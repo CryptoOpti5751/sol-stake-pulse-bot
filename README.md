@@ -2,7 +2,7 @@
 
 Telegram bot that tracks **Solana native staking rewards** for one or more wallets. Built for the [Long Tail](https://superteam.fun/earn/hackathon/long-tail) hackathon (Consumer Apps track) by CoinGecko API × Superteam.
 
-> **Status:** `/start` and `/price` show live SOL quotes from CoinGecko Pro in each user’s preferred fiat (default USD). Per-user wallet tracking, `/stakes` discovery, `/rewards` inflation reports, and background `/notify` alerts for new epoch rewards and stake activate/deactivate are live.
+> **Status:** `/start` and `/price` show live SOL quotes from CoinGecko Pro in each user’s preferred fiat (default USD). Per-user wallet tracking, `/stakes` discovery, `/rewards` lifetime inflation reports (Vortex, incl. inactive/closed stake accounts), and background `/notify` alerts for new epoch rewards and stake activate/deactivate are live.
 
 ## Setup
 
@@ -27,7 +27,7 @@ cp env.example .env
 | --- | --- | --- |
 | `TELEGRAM_BOT_TOKEN` | yes | BotFather token |
 | `COINGECKO_API_KEY` | yes | CoinGecko Pro / Analyst key (`x-cg-pro-api-key`) |
-| `SOLANA_RPC_URL` | no | Solana JSON-RPC URL for stake discovery, rewards, and notification polls (default `https://api.mainnet-beta.solana.com`) |
+| `SOLANA_RPC_URL` | no | Solana JSON-RPC URL for stake discovery and notification polls (default `https://api.mainnet-beta.solana.com`) |
 | `WALLET_DATA_DIR` | no | Directory for `wallets.json`, `notifications.json`, and `currency.json` (default `./data`) |
 | `NOTIFY_POLL_INTERVAL_MS` | no | Background notification poll interval in ms (default `300000` = 5 minutes) |
 
@@ -57,7 +57,7 @@ Open the bot in Telegram and send `/start` or `/price`. You should see the curre
 | `/removewallet <solana_address>` | Remove a tracked wallet for this Telegram user |
 | `/wallets` | List wallets tracked for this Telegram user |
 | `/stakes [solana_address]` | Discover stake accounts (all states) for tracked wallets, or one address |
-| `/rewards [solana_address]` | Inflation rewards across recent epochs with SOL + fiat then/now |
+| `/rewards [solana_address]` | Lifetime inflation rewards (incl. inactive/closed stake accounts) with SOL + fiat then/now |
 | `/notify [on\|off\|status]` | Enable, disable, or show staking notification status |
 | `/help` | Short command list |
 
@@ -65,7 +65,7 @@ Wallet state is stored in `data/wallets.json` (gitignored), keyed by Telegram us
 
 `/stakes` queries `SOLANA_RPC_URL` with `@solana/web3.js`, aggregates account counts and SOL balances per wallet by state (`active`, `activating`, `deactivating`, `inactive`), and returns a clear error if the RPC call fails.
 
-`/rewards` discovers those stake accounts, calls `getInflationReward` across the last ~15 completed epochs, and prices each epoch’s SOL in your preferred fiat at epoch time and at current time — every fiat figure from CoinGecko Pro.
+`/rewards` pulls **lifetime** authority rewards from the free [Vortex](https://api.vx.tools/llms.txt) API (`/stake/authority/rewards`, role `withdrawer`, falling back to `staker`). That stream includes stake accounts that are now inactive or closed. The bot aggregates every epoch’s SOL, shows a lifetime total (SOL + fiat now), lists the most recent ~15 reward epochs as compact two-line blocks with fiat then/now, and caps the message so Telegram limits are respected. Every fiat figure is still from CoinGecko Pro. No Vortex API key is required.
 
 `/notify on` starts a background poll of your saved wallets. The first poll baselines silently; later polls Telegram you for new epoch inflation rewards (SOL + CoinGecko fiat now), stake activated, and stake deactivated / unstaked.
 
@@ -84,8 +84,8 @@ Wherever a price is shown, the bot attributes: **Data by CoinGecko API**. Guide:
 
 - Addresses are validated as base58 32-byte pubkeys before storage.
 - `/stakes` uses `@solana/web3.js` against `SOLANA_RPC_URL` to discover stake accounts where the wallet is staker or withdrawer (active / activating / deactivating / inactive) and aggregates balances per wallet.
-- `/rewards` uses the same discovery path, then `getInflationReward` per completed epoch (with block times for epoch dates).
-- Background notifications re-use stake discovery + `getInflationReward` for newly completed epochs, comparing last-seen stake activation state to detect activate / deactivate / unstake.
+- `/rewards` uses free Vortex `/stake/authority/rewards` (jsonl, lamports) for lifetime withdrawer/staker reward history, plus Vortex `/epoch` for epoch dates; CoinGecko Pro prices the displayed rows.
+- Background notifications still re-use stake discovery + RPC `getInflationReward` for newly completed epochs, comparing last-seen stake activation state to detect activate / deactivate / unstake.
 
 ## Screenshots
 
@@ -100,7 +100,7 @@ src/
   wallets.ts        # per-user wallet JSON store + pubkey validation
   currency.ts       # per-user fiat preference JSON store (default usd)
   stakes.ts         # Solana stake account discovery + formatting
-  rewards.ts        # inflation rewards report (getInflationReward + CoinGecko fiat)
+  rewards.ts        # lifetime inflation rewards (Vortex authority stream + CoinGecko fiat)
   notifications.ts  # notify prefs, last-seen state, background poller
   coingecko.ts      # Pro SOL fiat helpers (current + historical + supported list)
   config.ts         # env loading
