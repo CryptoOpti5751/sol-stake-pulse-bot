@@ -1,0 +1,5 @@
+{
+  "name": "sol-stake-pulse-bot",
+  "install": "[ ! -d '/agent/repos/sol-stake-pulse-bot' ] || cd '/agent/repos/sol-stake-pulse-bot' || exit $?\ntest -f README.md\ngrep -q 'sol-stake-pulse-bot' README.md",
+  "start": "# No long-running services are required for the current repository contents.\nexit 0"
+}
