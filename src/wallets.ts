@@ -76,6 +76,22 @@ export async function listWallets(telegramUserId: number): Promise<string[]> {
   return [...(store[userKey(telegramUserId)] ?? [])];
 }
 
+/** All Telegram users who currently have at least one tracked wallet. */
+export async function listUsersWithWallets(): Promise<number[]> {
+  const store = await readStore();
+  const userIds: number[] = [];
+  for (const [key, wallets] of Object.entries(store)) {
+    if (wallets.length === 0) {
+      continue;
+    }
+    const id = Number(key);
+    if (Number.isInteger(id) && id > 0) {
+      userIds.push(id);
+    }
+  }
+  return userIds.sort((a, b) => a - b);
+}
+
 export async function addWallet(
   telegramUserId: number,
   address: string,
