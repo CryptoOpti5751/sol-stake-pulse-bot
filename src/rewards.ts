@@ -73,20 +73,6 @@ function escapeHtml(text: string): string {
     .replace(/>/g, "&gt;");
 }
 
-function padLeft(text: string, width: number): string {
-  if (text.length >= width) {
-    return text;
-  }
-  return " ".repeat(width - text.length) + text;
-}
-
-function padRight(text: string, width: number): string {
-  if (text.length >= width) {
-    return text;
-  }
-  return text + " ".repeat(width - text.length);
-}
-
 /** SOL formatting that keeps sub-0.0001 rewards visible (up to lamport precision). */
 function formatRewardSol(sol: number): string {
   if (sol === 0) {
@@ -102,35 +88,26 @@ function formatRewardSol(sol: number): string {
 }
 
 /**
- * Build a fixed-width column table for Telegram monospace (`<pre>`).
- * Columns: Epoch | Date | SOL | {FIAT} then | {FIAT} now
+ * Compact per-epoch blocks for Telegram — readable on narrow phones without a
+ * wide monospace table, and still clear on tablet/desktop.
+ *
+ * Example:
+ *   Epoch 894 · 2026-03-04
+ *   0.0082 SOL · $1.02 then / $1.08 now
  */
-function formatAlignedRewardsTable(report: RewardsReport): string {
-  const fiatLabel = report.currency.toUpperCase();
-  const headers = ["Epoch", "Date", "SOL", `${fiatLabel} then`, `${fiatLabel} now`];
-  const alignRight = [true, false, true, true, true];
-
-  const rows = report.rows.map((row) => [
-    String(row.epoch),
-    row.dateIso,
-    formatRewardSol(row.sol),
-    row.fiatThen === null ? "n/a" : formatFiatAmount(row.fiatThen, report.currency),
-    formatFiatAmount(row.fiatNow, report.currency),
-  ]);
-
-  const widths = headers.map((header, col) =>
-    Math.max(header.length, ...rows.map((row) => row[col]!.length)),
-  );
-
-  const formatRow = (cols: string[]): string =>
-    cols
-      .map((cell, col) =>
-        alignRight[col] ? padLeft(cell, widths[col]!) : padRight(cell, widths[col]!),
-      )
-      .join("  ");
-
-  const separator = widths.map((width) => "-".repeat(width)).join("  ");
-  return [formatRow(headers), separator, ...rows.map(formatRow)].join("\n");
+function formatCompactEpochBlocks(report: RewardsReport): string {
+  const blocks = report.rows.map((row) => {
+    const then =
+      row.fiatThen === null
+        ? "n/a then"
+        : `${formatFiatAmount(row.fiatThen, report.currency)} then`;
+    const now = `${formatFiatAmount(row.fiatNow, report.currency)} now`;
+    return [
+      `Epoch ${row.epoch} · ${row.dateIso}`,
+      `${formatRewardSol(row.sol)} SOL · ${then} / ${now}`,
+    ].join("\n");
+  });
+  return blocks.join("\n\n");
 }
 
 async function withRpc<T>(label: string, fn: () => Promise<T>): Promise<T> {
@@ -317,8 +294,8 @@ export async function buildRewardsReport(
 
 /**
  * Format a rewards report for Telegram.
- * When rows exist, the epoch table is wrapped in `<pre>` for monospace column alignment —
- * send with `parse_mode: "HTML"`.
+ * Epoch rows use short stacked blocks so narrow phones do not need a wide
+ * monospace table. Send with `parse_mode: "HTML"` (text is escaped).
  */
 export function formatRewardsReport(report: RewardsReport): string {
   const walletLabel =
@@ -359,11 +336,11 @@ export function formatRewardsReport(report: RewardsReport): string {
       .join("\n");
   }
 
-  const table = formatAlignedRewardsTable(report);
+  const epochBlocks = formatCompactEpochBlocks(report);
   return [
     ...headerLines.map(escapeHtml),
     "",
-    `<pre>${escapeHtml(table)}</pre>`,
+    escapeHtml(epochBlocks),
     "",
     escapeHtml(`${pair} now: ${formatFiatAmount(report.priceNow, report.currency)}`),
     escapeHtml("Data by CoinGecko API"),
