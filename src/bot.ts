@@ -14,6 +14,7 @@ import {
 import {
   buildRewardsReport,
   formatRewardsReport,
+  VortexRewardsError,
 } from "./rewards.js";
 import {
   formatStakesReport,
@@ -34,7 +35,7 @@ const HELP = [
   "/removewallet <solana_address> — stop tracking a wallet",
   "/wallets — list wallets you are tracking",
   "/stakes [solana_address] — stake accounts for your wallets (or one address)",
-  "/rewards [solana_address] — inflation rewards with fiat then/now (CoinGecko Pro)",
+  "/rewards [solana_address] — lifetime inflation rewards (incl. inactive/closed) with fiat then/now",
   "/notify [on|off|status] — enable, disable, or check staking notifications",
 ].join("\n");
 
@@ -325,8 +326,8 @@ export function createBot(token: string): Telegraf {
     const currency = await getUserCurrency(userId);
     await ctx.reply(
       wallets.length === 1
-        ? `Building rewards report in ${currency.toUpperCase()} (this can take a minute)…`
-        : `Building rewards report for ${wallets.length} wallets in ${currency.toUpperCase()} (this can take a minute)…`,
+        ? `Fetching lifetime staking rewards in ${currency.toUpperCase()} (Vortex; large wallets can take tens of seconds)…`
+        : `Fetching lifetime staking rewards for ${wallets.length} wallets in ${currency.toUpperCase()} (Vortex; can take a while)…`,
     );
 
     try {
@@ -334,14 +335,14 @@ export function createBot(token: string): Telegraf {
       await ctx.reply(formatRewardsReport(report), { parse_mode: "HTML" });
     } catch (err) {
       const message =
-        err instanceof StakeRpcError
+        err instanceof VortexRewardsError || err instanceof StakeRpcError
           ? err.message
           : err instanceof Error
             ? err.message
             : String(err);
       console.error("Rewards report failed:", message);
       await ctx.reply(
-        err instanceof StakeRpcError
+        err instanceof VortexRewardsError || err instanceof StakeRpcError
           ? message
           : `Could not build rewards report right now: ${message}`,
       );
