@@ -1,3 +1,8 @@
+import { createReadStream, createWriteStream } from "node:fs";
+import { promises as fs } from "node:fs";
+import path from "node:path";
+import readline from "node:readline";
+import { finished } from "node:stream/promises";
 import {
   formatFiatAmount,
   getSolFiatPrice,
@@ -9,7 +14,7 @@ import { formatSolAmount } from "./stakes.js";
 import { isValidSolanaAddress } from "./wallets.js";
 
 const LAMPORTS_PER_SOL = 1_000_000_000;
-/** How many recent reward epochs to list in the Telegram message (lifetime total is always full). */
+/** How many reward epochs to list per Telegram page (lifetime total is always full). */
 export const DEFAULT_REWARD_EPOCHS = 15;
 /** Free Vortex stake explorer — no API key. */
 const VORTEX_BASE = "https://api.vx.tools";
@@ -17,6 +22,8 @@ const VORTEX_BASE = "https://api.vx.tools";
 const VORTEX_TIMEOUT_MS = 120_000;
 /** Soft cap while streaming so a pathological response cannot OOM the process. */
 const MAX_STREAM_ROWS = 500_000;
+/** Telegram Bot API document upload soft cap (official limit is 50 MB). */
+const MAX_CSV_BYTES = 45 * 1024 * 1024;
 /** ~2-day Solana epochs — used only if Vortex epoch timing is unavailable. */
 const APPROX_EPOCH_MS = 2 * 24 * 60 * 60 * 1000;
 
@@ -41,10 +48,15 @@ export type RewardsReport = {
   /** Oldest / newest epoch that contributed to the lifetime total. */
   firstEpoch: number;
   lastEpoch: number;
-  /** Recent epoch rows shown in the message (newest first). */
+  /** Epoch rows shown on this page (newest-first within the page). */
   rows: EpochRewardRow[];
-  /** True when more reward epochs exist than were listed in `rows`. */
+  /** True when more reward epochs exist beyond this page. */
   rowsTruncated: boolean;
+  /** Zero-based page index into newest-first epoch list. */
+  pageOffset: number;
+  pageSize: number;
+  hasOlder: boolean;
+  hasNewer: boolean;
   totalLamports: number;
   totalSol: number;
   /** Fiat-then for displayed rows only (null if any displayed row lacks a historical price). */
@@ -53,6 +65,22 @@ export type RewardsReport = {
   priceNow: number;
   /** Roles used per wallet when fetching Vortex data. */
   rolesUsed: Array<"withdrawer" | "staker">;
+};
+
+export type LifetimeRewardBundle = {
+  wallets: string[];
+  rolesUsed: Array<"withdrawer" | "staker">;
+  stakeAccountCount: number;
+  /** Newest-first epochs with positive inflation rewards. */
+  epochLamports: Array<{ epoch: number; lamports: number }>;
+  totalLamports: number;
+  detailPath: string;
+  detailRowCount: number;
+};
+
+export type RewardsBuildResult = {
+  report: RewardsReport;
+  bundle: LifetimeRewardBundle;
 };
 
 export class VortexRewardsError extends Error {
@@ -79,7 +107,29 @@ type VortexRole = "withdrawer" | "staker";
 type VortexRewardRow = {
   epoch?: unknown;
   stakeAccount?: unknown;
+  voteKey?: unknown;
+  name?: unknown;
+  state?: unknown;
+  delegatedStake?: unknown;
+  effective?: unknown;
   inflationReward?: unknown;
+  blockReward?: unknown;
+  locked?: unknown;
+};
+
+type DetailRewardRow = {
+  authority: string;
+  role: VortexRole;
+  epoch: number;
+  stakeAccount: string;
+  voteKey: string | null;
+  name: string | null;
+  state: string | null;
+  delegatedStake: number | null;
+  effective: number | null;
+  inflationReward: number;
+  blockReward: number | null;
+  locked: boolean | null;
 };
 
 type AuthorityRewardAggregate = {
@@ -87,6 +137,10 @@ type AuthorityRewardAggregate = {
   stakeAccounts: Set<string>;
   role: VortexRole;
   rowCount: number;
+};
+
+type DetailSink = {
+  write(row: DetailRewardRow): Promise<void>;
 };
 
 function lamportsToSol(lamports: number): number {
@@ -120,6 +174,20 @@ function formatRewardSol(sol: number): string {
     minimumFractionDigits: 0,
     maximumFractionDigits: 9,
   });
+}
+
+function formatSolCsv(lamports: number | null): string {
+  if (lamports === null) {
+    return "";
+  }
+  return (lamports / LAMPORTS_PER_SOL).toFixed(9).replace(/\.?0+$/, "") || "0";
+}
+
+function csvEscape(value: string): string {
+  if (/[",\n\r]/.test(value)) {
+    return `"${value.replace(/"/g, '""')}"`;
+  }
+  return value;
 }
 
 /**
@@ -196,7 +264,23 @@ async function readResponseText(res: Response): Promise<string> {
   }
 }
 
-function parseRewardLine(line: string): { epoch: number; stakeAccount: string; lamports: number } | null {
+function asFiniteNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function asStringOrNull(value: unknown): string | null {
+  return typeof value === "string" && value ? value : null;
+}
+
+function asBooleanOrNull(value: unknown): boolean | null {
+  return typeof value === "boolean" ? value : null;
+}
+
+function parseDetailLine(
+  line: string,
+  authority: string,
+  role: VortexRole,
+): DetailRewardRow | null {
   let parsed: VortexRewardRow;
   try {
     parsed = JSON.parse(line) as VortexRewardRow;
@@ -211,24 +295,100 @@ function parseRewardLine(line: string): { epoch: number; stakeAccount: string; l
   if (typeof stakeAccount !== "string" || !stakeAccount) {
     return null;
   }
-  const reward = parsed.inflationReward;
-  const lamports = typeof reward === "number" && Number.isFinite(reward) ? Math.max(0, reward) : 0;
-  return { epoch, stakeAccount, lamports };
+  const reward = asFiniteNumber(parsed.inflationReward);
+  return {
+    authority,
+    role,
+    epoch,
+    stakeAccount,
+    voteKey: asStringOrNull(parsed.voteKey),
+    name: asStringOrNull(parsed.name),
+    state: asStringOrNull(parsed.state),
+    delegatedStake: asFiniteNumber(parsed.delegatedStake),
+    effective: asFiniteNumber(parsed.effective),
+    inflationReward: reward === null ? 0 : Math.max(0, reward),
+    blockReward: asFiniteNumber(parsed.blockReward),
+    locked: asBooleanOrNull(parsed.locked),
+  };
+}
+
+async function createDetailSink(detailPath: string): Promise<{
+  sink: DetailSink;
+  close: () => Promise<void>;
+}> {
+  await fs.mkdir(path.dirname(detailPath), { recursive: true });
+  const stream = createWriteStream(detailPath, { encoding: "utf8", flags: "w" });
+  let chain: Promise<void> = Promise.resolve();
+
+  const sink: DetailSink = {
+    write(row: DetailRewardRow): Promise<void> {
+      const line = `${JSON.stringify(row)}\n`;
+      chain = chain.then(
+        () =>
+          new Promise<void>((resolve, reject) => {
+            stream.write(line, (err) => {
+              if (err) {
+                reject(err);
+                return;
+              }
+              resolve();
+            });
+          }),
+      );
+      return chain;
+    },
+  };
+
+  return {
+    sink,
+    close: async () => {
+      await chain;
+      stream.end();
+      await finished(stream);
+    },
+  };
 }
 
 async function consumeJsonlRewards(
   res: Response,
   into: { lamportsByEpoch: Map<number, number>; stakeAccounts: Set<string> },
+  authority: string,
+  role: VortexRole,
+  detail: DetailSink | null,
 ): Promise<number> {
   if (!res.body) {
     const text = await readResponseText(res);
-    return consumeJsonlText(text, into);
+    return consumeJsonlText(text, into, authority, role, detail);
   }
 
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let pending = "";
   let rows = 0;
+
+  const handleLine = async (line: string): Promise<void> => {
+    const parsed = parseDetailLine(line, authority, role);
+    if (!parsed) {
+      return;
+    }
+    rows += 1;
+    if (rows > MAX_STREAM_ROWS) {
+      throw new VortexRewardsError(
+        `Vortex rewards stream exceeded ${MAX_STREAM_ROWS.toLocaleString("en-US")} rows; refusing to continue.`,
+        { status: null, code: "too_large" },
+      );
+    }
+    into.stakeAccounts.add(parsed.stakeAccount);
+    if (parsed.inflationReward > 0) {
+      into.lamportsByEpoch.set(
+        parsed.epoch,
+        (into.lamportsByEpoch.get(parsed.epoch) ?? 0) + parsed.inflationReward,
+      );
+    }
+    if (detail) {
+      await detail.write(parsed);
+    }
+  };
 
   while (true) {
     const { done, value } = await reader.read();
@@ -241,23 +401,7 @@ async function consumeJsonlRewards(
       const line = pending.slice(0, newline).trim();
       pending = pending.slice(newline + 1);
       if (line) {
-        const parsed = parseRewardLine(line);
-        if (parsed) {
-          rows += 1;
-          if (rows > MAX_STREAM_ROWS) {
-            throw new VortexRewardsError(
-              `Vortex rewards stream exceeded ${MAX_STREAM_ROWS.toLocaleString("en-US")} rows; refusing to continue.`,
-              { status: null, code: "too_large" },
-            );
-          }
-          into.stakeAccounts.add(parsed.stakeAccount);
-          if (parsed.lamports > 0) {
-            into.lamportsByEpoch.set(
-              parsed.epoch,
-              (into.lamportsByEpoch.get(parsed.epoch) ?? 0) + parsed.lamports,
-            );
-          }
-        }
+        await handleLine(line);
       }
       newline = pending.indexOf("\n");
     }
@@ -266,33 +410,26 @@ async function consumeJsonlRewards(
   pending += decoder.decode();
   const last = pending.trim();
   if (last) {
-    const parsed = parseRewardLine(last);
-    if (parsed) {
-      rows += 1;
-      into.stakeAccounts.add(parsed.stakeAccount);
-      if (parsed.lamports > 0) {
-        into.lamportsByEpoch.set(
-          parsed.epoch,
-          (into.lamportsByEpoch.get(parsed.epoch) ?? 0) + parsed.lamports,
-        );
-      }
-    }
+    await handleLine(last);
   }
 
   return rows;
 }
 
-function consumeJsonlText(
+async function consumeJsonlText(
   text: string,
   into: { lamportsByEpoch: Map<number, number>; stakeAccounts: Set<string> },
-): number {
+  authority: string,
+  role: VortexRole,
+  detail: DetailSink | null,
+): Promise<number> {
   let rows = 0;
   for (const raw of text.split("\n")) {
     const line = raw.trim();
     if (!line) {
       continue;
     }
-    const parsed = parseRewardLine(line);
+    const parsed = parseDetailLine(line, authority, role);
     if (!parsed) {
       continue;
     }
@@ -304,11 +441,14 @@ function consumeJsonlText(
       );
     }
     into.stakeAccounts.add(parsed.stakeAccount);
-    if (parsed.lamports > 0) {
+    if (parsed.inflationReward > 0) {
       into.lamportsByEpoch.set(
         parsed.epoch,
-        (into.lamportsByEpoch.get(parsed.epoch) ?? 0) + parsed.lamports,
+        (into.lamportsByEpoch.get(parsed.epoch) ?? 0) + parsed.inflationReward,
       );
+    }
+    if (detail) {
+      await detail.write(parsed);
     }
   }
   return rows;
@@ -321,6 +461,7 @@ function consumeJsonlText(
 async function fetchAuthorityRewards(
   address: string,
   role: VortexRole,
+  detail: DetailSink | null,
 ): Promise<AuthorityRewardAggregate | null> {
   const url = new URL(`${VORTEX_BASE}/stake/authority/rewards`);
   url.searchParams.set("address", address);
@@ -342,8 +483,8 @@ async function fetchAuthorityRewards(
         { status: null, code: "timeout", cause: err },
       );
     }
-    const detail = err instanceof Error ? err.message : String(err);
-    throw new VortexRewardsError(`Could not reach Vortex rewards API: ${detail}`, {
+    const detailMsg = err instanceof Error ? err.message : String(err);
+    throw new VortexRewardsError(`Could not reach Vortex rewards API: ${detailMsg}`, {
       status: null,
       code: "upstream",
       cause: err,
@@ -364,7 +505,7 @@ async function fetchAuthorityRewards(
   const stakeAccounts = new Set<string>();
   let rowCount: number;
   try {
-    rowCount = await consumeJsonlRewards(res, { lamportsByEpoch, stakeAccounts });
+    rowCount = await consumeJsonlRewards(res, { lamportsByEpoch, stakeAccounts }, address, role, detail);
   } catch (err) {
     if (err instanceof VortexRewardsError) {
       throw err;
@@ -375,8 +516,8 @@ async function fetchAuthorityRewards(
         { status: null, code: "timeout", cause: err },
       );
     }
-    const detail = err instanceof Error ? err.message : String(err);
-    throw new VortexRewardsError(`Failed while reading Vortex rewards stream: ${detail}`, {
+    const detailMsg = err instanceof Error ? err.message : String(err);
+    throw new VortexRewardsError(`Failed while reading Vortex rewards stream: ${detailMsg}`, {
       status: null,
       code: "upstream",
       cause: err,
@@ -390,12 +531,15 @@ async function fetchAuthorityRewards(
  * Prefer withdrawer (matches “wallet received”); fall back to staker when the
  * address is not indexed as a withdrawer authority.
  */
-async function fetchRewardsForWallet(address: string): Promise<AuthorityRewardAggregate | null> {
-  const asWithdrawer = await fetchAuthorityRewards(address, "withdrawer");
+async function fetchRewardsForWallet(
+  address: string,
+  detail: DetailSink | null,
+): Promise<AuthorityRewardAggregate | null> {
+  const asWithdrawer = await fetchAuthorityRewards(address, "withdrawer", detail);
   if (asWithdrawer && (asWithdrawer.rowCount > 0 || asWithdrawer.stakeAccounts.size > 0)) {
     return asWithdrawer;
   }
-  const asStaker = await fetchAuthorityRewards(address, "staker");
+  const asStaker = await fetchAuthorityRewards(address, "staker", detail);
   if (asStaker && (asStaker.rowCount > 0 || asStaker.stakeAccounts.size > 0)) {
     return asStaker;
   }
@@ -439,15 +583,13 @@ async function resolveEpochDateIso(epoch: number, newestEpoch: number): Promise<
 }
 
 /**
- * Build a lifetime inflation-rewards report for one or more wallets.
- * Uses the free Vortex `/stake/authority/rewards` stream (inactive/closed accounts
- * included) and CoinGecko Pro for every fiat figure on displayed epochs.
+ * Fetch lifetime Vortex reward history for wallets, write normalized detail JSONL
+ * for CSV export, and return epoch aggregates for paging.
  */
-export async function buildRewardsReport(
+export async function fetchLifetimeRewardBundle(
   walletAddresses: string[],
-  recentEpochsToShow: number = DEFAULT_REWARD_EPOCHS,
-  vsCurrency: string = DEFAULT_FIAT,
-): Promise<RewardsReport> {
+  detailPath: string,
+): Promise<LifetimeRewardBundle> {
   const wallets = [...new Set(walletAddresses.map((w) => w.trim()).filter(Boolean))];
   if (wallets.length === 0) {
     throw new Error("No wallets provided");
@@ -458,30 +600,39 @@ export async function buildRewardsReport(
     }
   }
 
-  const currency = vsCurrency.trim().toLowerCase() || DEFAULT_FIAT;
-  const displayLimit = Math.max(1, recentEpochsToShow);
-
+  const { sink, close } = await createDetailSink(detailPath);
   const lamportsByEpoch = new Map<number, number>();
   const stakeAccounts = new Set<string>();
   const rolesUsed: Array<"withdrawer" | "staker"> = [];
   let anyAuthority = false;
+  let detailRowCount = 0;
 
-  for (const wallet of wallets) {
-    const aggregate = await fetchRewardsForWallet(wallet);
-    if (!aggregate) {
-      continue;
+  try {
+    for (const wallet of wallets) {
+      const aggregate = await fetchRewardsForWallet(wallet, sink);
+      if (!aggregate) {
+        continue;
+      }
+      anyAuthority = true;
+      rolesUsed.push(aggregate.role);
+      detailRowCount += aggregate.rowCount;
+      for (const account of aggregate.stakeAccounts) {
+        stakeAccounts.add(account);
+      }
+      for (const [epoch, lamports] of aggregate.lamportsByEpoch) {
+        lamportsByEpoch.set(epoch, (lamportsByEpoch.get(epoch) ?? 0) + lamports);
+      }
     }
-    anyAuthority = true;
-    rolesUsed.push(aggregate.role);
-    for (const account of aggregate.stakeAccounts) {
-      stakeAccounts.add(account);
-    }
-    for (const [epoch, lamports] of aggregate.lamportsByEpoch) {
-      lamportsByEpoch.set(epoch, (lamportsByEpoch.get(epoch) ?? 0) + lamports);
-    }
+  } catch (err) {
+    await close().catch(() => undefined);
+    await fs.unlink(detailPath).catch(() => undefined);
+    throw err;
   }
 
+  await close();
+
   if (!anyAuthority) {
+    await fs.unlink(detailPath).catch(() => undefined);
     throw new VortexRewardsError(
       wallets.length === 1
         ? "Vortex has no stake-authority rewards history for this wallet as withdrawer or staker."
@@ -490,36 +641,74 @@ export async function buildRewardsReport(
     );
   }
 
-  const epochsWithRewards = [...lamportsByEpoch.keys()].sort((a, b) => b - a);
-  const totalLamports = epochsWithRewards.reduce(
-    (sum, epoch) => sum + (lamportsByEpoch.get(epoch) ?? 0),
-    0,
-  );
-  const totalSol = lamportsToSol(totalLamports);
-  const firstEpoch = epochsWithRewards.length > 0 ? epochsWithRewards[epochsWithRewards.length - 1]! : 0;
-  const lastEpoch = epochsWithRewards.length > 0 ? epochsWithRewards[0]! : 0;
+  const epochLamports = [...lamportsByEpoch.entries()]
+    .filter(([, lamports]) => lamports > 0)
+    .sort((a, b) => b[0] - a[0])
+    .map(([epoch, lamports]) => ({ epoch, lamports }));
 
-  const displayEpochs = epochsWithRewards.slice(0, displayLimit);
-  const rowsTruncated = epochsWithRewards.length > displayEpochs.length;
+  const totalLamports = epochLamports.reduce((sum, row) => sum + row.lamports, 0);
+
+  return {
+    wallets,
+    rolesUsed: [...new Set(rolesUsed)],
+    stakeAccountCount: stakeAccounts.size,
+    epochLamports,
+    totalLamports,
+    detailPath,
+    detailRowCount,
+  };
+}
+
+/**
+ * Build one page of the rewards report from an already-fetched lifetime bundle.
+ * Lifetime totals stay stable across pages; only the shown epoch blocks change.
+ */
+export async function buildRewardsReportPage(
+  bundle: Pick<
+    LifetimeRewardBundle,
+    "wallets" | "rolesUsed" | "stakeAccountCount" | "epochLamports" | "totalLamports"
+  >,
+  vsCurrency: string = DEFAULT_FIAT,
+  pageOffset: number = 0,
+  pageSize: number = DEFAULT_REWARD_EPOCHS,
+  priceNowOverride?: number,
+): Promise<RewardsReport> {
+  const currency = vsCurrency.trim().toLowerCase() || DEFAULT_FIAT;
+  const size = Math.max(1, pageSize);
+  const epochsWithRewards = bundle.epochLamports.length;
+  const maxPage = Math.max(0, Math.ceil(epochsWithRewards / size) - 1);
+  const offset = Math.min(Math.max(0, Math.floor(pageOffset)), maxPage);
+  const firstEpoch =
+    epochsWithRewards > 0 ? bundle.epochLamports[epochsWithRewards - 1]!.epoch : 0;
+  const lastEpoch = epochsWithRewards > 0 ? bundle.epochLamports[0]!.epoch : 0;
+  const totalSol = lamportsToSol(bundle.totalLamports);
+
+  const start = offset * size;
+  const pageEpochs = bundle.epochLamports.slice(start, start + size);
+  const hasNewer = offset > 0;
+  const hasOlder = start + pageEpochs.length < epochsWithRewards;
+  const rowsTruncated = hasOlder || hasNewer;
+
+  const quoteNow =
+    typeof priceNowOverride === "number" && Number.isFinite(priceNowOverride)
+      ? { price: priceNowOverride }
+      : await getSolFiatPrice(currency);
+  const priceNow = quoteNow.price;
 
   const dateByEpoch = new Map<number, string>();
-  for (const epoch of displayEpochs) {
-    dateByEpoch.set(epoch, await resolveEpochDateIso(epoch, lastEpoch));
+  for (const row of pageEpochs) {
+    dateByEpoch.set(row.epoch, await resolveEpochDateIso(row.epoch, lastEpoch));
   }
-
-  const quoteNow = await getSolFiatPrice(currency);
-  const priceNow = quoteNow.price;
   const historical = await getSolFiatPricesOnDates([...dateByEpoch.values()], currency);
 
-  const rows: EpochRewardRow[] = displayEpochs.map((epoch) => {
-    const lamports = lamportsByEpoch.get(epoch) ?? 0;
-    const sol = lamportsToSol(lamports);
-    const dateIso = dateByEpoch.get(epoch)!;
+  const rows: EpochRewardRow[] = pageEpochs.map((row) => {
+    const sol = lamportsToSol(row.lamports);
+    const dateIso = dateByEpoch.get(row.epoch)!;
     const priceThen = historical.get(dateIso) ?? null;
     return {
-      epoch,
+      epoch: row.epoch,
       dateIso,
-      lamports,
+      lamports: row.lamports,
       sol,
       fiatThen: priceThen === null ? null : sol * priceThen,
       fiatNow: sol * priceNow,
@@ -534,21 +723,50 @@ export async function buildRewardsReport(
     : null;
 
   return {
-    wallets,
+    wallets: bundle.wallets,
     currency,
-    stakeAccountCount: stakeAccounts.size,
-    epochsWithRewards: epochsWithRewards.length,
+    stakeAccountCount: bundle.stakeAccountCount,
+    epochsWithRewards,
     firstEpoch,
     lastEpoch,
     rows,
     rowsTruncated,
-    totalLamports,
+    pageOffset: offset,
+    pageSize: size,
+    hasOlder,
+    hasNewer,
+    totalLamports: bundle.totalLamports,
     totalSol,
     totalFiatThen,
     totalFiatNow: totalSol * priceNow,
     priceNow,
-    rolesUsed: [...new Set(rolesUsed)],
+    rolesUsed: [...bundle.rolesUsed],
   };
+}
+
+/**
+ * Build a lifetime inflation-rewards report for one or more wallets.
+ * Uses the free Vortex `/stake/authority/rewards` stream (inactive/closed accounts
+ * included) and CoinGecko Pro for every fiat figure on displayed epochs.
+ */
+export async function buildRewardsReport(
+  walletAddresses: string[],
+  recentEpochsToShow: number = DEFAULT_REWARD_EPOCHS,
+  vsCurrency: string = DEFAULT_FIAT,
+  detailPath?: string,
+): Promise<RewardsBuildResult> {
+  const currency = vsCurrency.trim().toLowerCase() || DEFAULT_FIAT;
+  const cachePath =
+    detailPath ??
+    path.join(
+      process.env.WALLET_DATA_DIR?.trim() || path.join(process.cwd(), "data"),
+      "rewards-cache",
+      `tmp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.jsonl`,
+    );
+
+  const bundle = await fetchLifetimeRewardBundle(walletAddresses, cachePath);
+  const report = await buildRewardsReportPage(bundle, currency, 0, recentEpochsToShow);
+  return { report, bundle };
 }
 
 /**
@@ -585,9 +803,16 @@ export function formatRewardsReport(report: RewardsReport): string {
       .join("\n");
   }
 
-  const shownNote = report.rowsTruncated
-    ? `Recent ${report.rows.length} of ${report.epochsWithRewards} reward epochs (fiat then/now on rows below):`
-    : `Reward epochs (fiat then/now):`;
+  const rangeStart = report.pageOffset * report.pageSize + 1;
+  const rangeEnd = report.pageOffset * report.pageSize + report.rows.length;
+  let shownNote: string;
+  if (!report.hasOlder && !report.hasNewer) {
+    shownNote = "Reward epochs (fiat then/now):";
+  } else if (report.pageOffset === 0) {
+    shownNote = `Recent ${report.rows.length} of ${report.epochsWithRewards} reward epochs (fiat then/now on rows below):`;
+  } else {
+    shownNote = `Older epochs ${rangeStart}–${rangeEnd} of ${report.epochsWithRewards} (fiat then/now on rows below):`;
+  }
 
   const shownThen =
     report.totalFiatThen !== null
@@ -608,4 +833,167 @@ export function formatRewardsReport(report: RewardsReport): string {
     escapeHtml(`${pair} now: ${formatFiatAmount(report.priceNow, report.currency)}`),
     escapeHtml("Data by CoinGecko API · rewards via Vortex"),
   ].join("\n");
+}
+
+/** Inline keyboard for rewards paging + CSV. callback_data stays well under 64 bytes. */
+export function rewardsInlineKeyboard(
+  sessionId: string,
+  pageOffset: number,
+  hasOlder: boolean,
+  hasNewer: boolean,
+): {
+  inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+} {
+  const navRow: Array<{ text: string; callback_data: string }> = [];
+  if (hasNewer) {
+    navRow.push({
+      text: "Show newer",
+      callback_data: `rp:${sessionId}:${pageOffset - 1}`,
+    });
+  }
+  if (hasOlder) {
+    navRow.push({
+      text: "Show older",
+      callback_data: `rp:${sessionId}:${pageOffset + 1}`,
+    });
+  }
+
+  const rows: Array<Array<{ text: string; callback_data: string }>> = [];
+  if (navRow.length > 0) {
+    rows.push(navRow);
+  }
+  rows.push([{ text: "Export CSV", callback_data: `rc:${sessionId}` }]);
+  return { inline_keyboard: rows };
+}
+
+export type RewardsCsvResult = {
+  filename: string;
+  /** Absolute path to a temp CSV ready for Telegram upload. */
+  filePath: string;
+  rowCount: number;
+  byteLength: number;
+};
+
+/**
+ * Build a CSV document from a cached Vortex detail JSONL file.
+ * Streams line-by-line into a temp file and refuses oversized exports.
+ */
+export async function buildRewardsCsv(
+  detailPath: string,
+  filenameHint: string,
+): Promise<RewardsCsvResult> {
+  const safeHint = filenameHint.replace(/[^a-zA-Z0-9._-]+/g, "_").slice(0, 40) || "rewards";
+  const filename = `sol-stake-rewards-${safeHint}.csv`;
+  const outPath = path.join(
+    path.dirname(detailPath),
+    `${path.basename(detailPath, path.extname(detailPath))}.csv`,
+  );
+
+  let input: ReturnType<typeof createReadStream>;
+  try {
+    input = createReadStream(detailPath, { encoding: "utf8" });
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new VortexRewardsError(
+      `Rewards CSV cache is missing or unreadable. Run /rewards again, then tap Export CSV. (${detail})`,
+      { status: null, code: "upstream", cause: err },
+    );
+  }
+
+  const header = [
+    "epoch",
+    "stakeAccount",
+    "inflationRewardSol",
+    "authority",
+    "role",
+    "voteKey",
+    "name",
+    "state",
+    "delegatedStakeSol",
+    "effectiveSol",
+    "blockRewardSol",
+    "locked",
+  ].join(",");
+
+  const output = createWriteStream(outPath, { encoding: "utf8", flags: "w" });
+  const writeChunk = (chunk: string): Promise<void> =>
+    new Promise((resolve, reject) => {
+      output.write(chunk, (err) => (err ? reject(err) : resolve()));
+    });
+
+  let rowCount = 0;
+  let byteLength = 0;
+
+  try {
+    const headerLine = `${header}\n`;
+    byteLength += Buffer.byteLength(headerLine, "utf8");
+    await writeChunk(headerLine);
+
+    const rl = readline.createInterface({ input, crlfDelay: Infinity });
+    for await (const rawLine of rl) {
+      const line = rawLine.trim();
+      if (!line) {
+        continue;
+      }
+      let row: DetailRewardRow;
+      try {
+        row = JSON.parse(line) as DetailRewardRow;
+      } catch {
+        continue;
+      }
+      if (typeof row.epoch !== "number" || typeof row.stakeAccount !== "string") {
+        continue;
+      }
+
+      const csvLine = [
+        String(row.epoch),
+        csvEscape(row.stakeAccount),
+        formatSolCsv(row.inflationReward ?? 0),
+        csvEscape(typeof row.authority === "string" ? row.authority : ""),
+        csvEscape(typeof row.role === "string" ? row.role : ""),
+        csvEscape(row.voteKey ?? ""),
+        csvEscape(row.name ?? ""),
+        csvEscape(row.state ?? ""),
+        formatSolCsv(row.delegatedStake ?? null),
+        formatSolCsv(row.effective ?? null),
+        formatSolCsv(row.blockReward ?? null),
+        row.locked === null || row.locked === undefined ? "" : row.locked ? "true" : "false",
+      ].join(",");
+
+      const next = `${csvLine}\n`;
+      const nextBytes = Buffer.byteLength(next, "utf8");
+      if (byteLength + nextBytes > MAX_CSV_BYTES) {
+        throw new VortexRewardsError(
+          `Rewards CSV would exceed ${Math.round(MAX_CSV_BYTES / (1024 * 1024))} MB (Telegram document limit). Try exporting a single wallet with /rewards <address>.`,
+          { status: null, code: "too_large" },
+        );
+      }
+
+      await writeChunk(next);
+      byteLength += nextBytes;
+      rowCount += 1;
+    }
+
+    output.end();
+    await finished(output);
+  } catch (err) {
+    input.destroy();
+    output.destroy();
+    await fs.unlink(outPath).catch(() => undefined);
+    if (err instanceof VortexRewardsError) {
+      throw err;
+    }
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new VortexRewardsError(
+      `Rewards CSV cache is missing or unreadable. Run /rewards again, then tap Export CSV. (${detail})`,
+      { status: null, code: "upstream", cause: err },
+    );
+  }
+
+  return {
+    filename,
+    filePath: outPath,
+    rowCount,
+    byteLength,
+  };
 }
