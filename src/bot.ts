@@ -1,6 +1,11 @@
 import { Telegraf } from "telegraf";
 import { formatSolUsdLine, getSolUsdPrice } from "./coingecko.js";
 import {
+  formatNotifyStatus,
+  getNotifyState,
+  setNotifyEnabled,
+} from "./notifications.js";
+import {
   buildRewardsReport,
   formatRewardsReport,
 } from "./rewards.js";
@@ -21,8 +26,7 @@ const HELP = [
   "/wallets — list wallets you are tracking",
   "/stakes [solana_address] — stake accounts for your wallets (or one address)",
   "/rewards [solana_address] — inflation rewards with USD then/now (CoinGecko Pro)",
-  "",
-  "Coming soon: notifications for new epoch rewards and stake changes.",
+  "/notify [on|off|status] — enable, disable, or check staking notifications",
 ].join("\n");
 
 function commandArg(text: string | undefined): string {
@@ -240,6 +244,55 @@ export function createBot(token: string): Telegraf {
           : `Could not build rewards report right now: ${message}`,
       );
     }
+  });
+
+  bot.command("notify", async (ctx) => {
+    const userId = requireUserId(ctx);
+    if (userId === null) {
+      await ctx.reply("Could not identify your Telegram user.");
+      return;
+    }
+
+    const arg = commandArg(ctx.message.text).toLowerCase();
+    const wallets = await listWallets(userId);
+
+    if (!arg || arg === "status") {
+      const state = await getNotifyState(userId);
+      await ctx.reply(formatNotifyStatus(state, wallets.length));
+      return;
+    }
+
+    if (arg === "on" || arg === "enable" || arg === "start") {
+      if (wallets.length === 0) {
+        await ctx.reply(
+          "Add at least one wallet with /addwallet <solana_address> before enabling notifications.",
+        );
+        return;
+      }
+      const state = await setNotifyEnabled(userId, true);
+      await ctx.reply(
+        [
+          "Staking notifications enabled.",
+          "You will be alerted on new epoch inflation rewards (with CoinGecko USD) and stake activate/deactivate.",
+          "The next background poll baselines your current stake state silently (no backlog spam).",
+          "",
+          formatNotifyStatus(state, wallets.length),
+        ].join("\n"),
+      );
+      return;
+    }
+
+    if (arg === "off" || arg === "disable" || arg === "stop") {
+      const state = await setNotifyEnabled(userId, false);
+      await ctx.reply(
+        ["Staking notifications disabled.", "", formatNotifyStatus(state, wallets.length)].join(
+          "\n",
+        ),
+      );
+      return;
+    }
+
+    await ctx.reply("Usage: /notify [on|off|status]");
   });
 
   bot.help(async (ctx) => {
