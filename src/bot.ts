@@ -1,5 +1,11 @@
 import { Telegraf } from "telegraf";
-import { formatSolUsdLine, getSolUsdPrice } from "./coingecko.js";
+import {
+  formatSolFiatLine,
+  getSolFiatPrice,
+  getSupportedVsCurrencies,
+  isSupportedVsCurrency,
+} from "./coingecko.js";
+import { DEFAULT_FIAT, getUserCurrency, setUserCurrency } from "./currency.js";
 import {
   formatNotifyStatus,
   getNotifyState,
@@ -19,13 +25,16 @@ import { addWallet, isValidSolanaAddress, listWallets, removeWallet } from "./wa
 
 const HELP = [
   "Commands:",
-  "/start — welcome + current SOL/USD",
-  "/price — current SOL/USD from CoinGecko Pro",
+  "/start — welcome + current SOL price (your fiat)",
+  "/price — current SOL price from CoinGecko Pro (your fiat)",
+  "/currency — show preferred fiat",
+  "/currency list — CoinGecko-supported vs currencies",
+  "/currency <code> — set preferred fiat (default usd)",
   "/addwallet <solana_address> — track a wallet for your Telegram user",
   "/removewallet <solana_address> — stop tracking a wallet",
   "/wallets — list wallets you are tracking",
   "/stakes [solana_address] — stake accounts for your wallets (or one address)",
-  "/rewards [solana_address] — inflation rewards with USD then/now (CoinGecko Pro)",
+  "/rewards [solana_address] — inflation rewards with fiat then/now (CoinGecko Pro)",
   "/notify [on|off|status] — enable, disable, or check staking notifications",
 ].join("\n");
 
@@ -41,22 +50,40 @@ function requireUserId(ctx: { from?: { id: number } }): number | null {
   return ctx.from?.id ?? null;
 }
 
-async function solPriceBlock(): Promise<string> {
+async function solPriceBlock(vsCurrency: string): Promise<string> {
   try {
-    const price = await getSolUsdPrice();
-    return formatSolUsdLine(price);
+    const price = await getSolFiatPrice(vsCurrency);
+    return formatSolFiatLine(price);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    console.error("CoinGecko Pro SOL/USD fetch failed:", message);
-    return "Could not fetch SOL/USD from CoinGecko Pro right now. Try /price again in a moment.";
+    console.error(`CoinGecko Pro SOL/${vsCurrency.toUpperCase()} fetch failed:`, message);
+    return `Could not fetch SOL/${vsCurrency.toUpperCase()} from CoinGecko Pro right now. Try /price again in a moment.`;
   }
+}
+
+function formatCurrencyList(codes: string[]): string {
+  const upper = codes.map((c) => c.toUpperCase());
+  const chunkSize = 12;
+  const rows: string[] = [];
+  for (let i = 0; i < upper.length; i += chunkSize) {
+    rows.push(upper.slice(i, i + chunkSize).join(", "));
+  }
+  return [
+    `Supported vs currencies (${codes.length}) from CoinGecko Pro:`,
+    ...rows,
+    "",
+    "Set one with /currency <code> (e.g. /currency eur).",
+    "Data by CoinGecko API",
+  ].join("\n");
 }
 
 export function createBot(token: string): Telegraf {
   const bot = new Telegraf(token);
 
   bot.start(async (ctx) => {
-    const priceBlock = await solPriceBlock();
+    const userId = requireUserId(ctx);
+    const currency = userId === null ? DEFAULT_FIAT : await getUserCurrency(userId);
+    const priceBlock = await solPriceBlock(currency);
     await ctx.reply(
       [
         "Welcome to SolStakePulseBot.",
@@ -70,7 +97,81 @@ export function createBot(token: string): Telegraf {
   });
 
   bot.command("price", async (ctx) => {
-    await ctx.reply(await solPriceBlock());
+    const userId = requireUserId(ctx);
+    const currency = userId === null ? DEFAULT_FIAT : await getUserCurrency(userId);
+    await ctx.reply(await solPriceBlock(currency));
+  });
+
+  bot.command("currency", async (ctx) => {
+    const userId = requireUserId(ctx);
+    if (userId === null) {
+      await ctx.reply("Could not identify your Telegram user.");
+      return;
+    }
+
+    const arg = commandArg(ctx.message.text).toLowerCase();
+
+    if (!arg) {
+      const current = await getUserCurrency(userId);
+      await ctx.reply(
+        [
+          `Preferred fiat: ${current.toUpperCase()}`,
+          "Default is USD when unset.",
+          "",
+          "Usage:",
+          "/currency list — show CoinGecko-supported codes",
+          "/currency <code> — set preference (e.g. /currency eur)",
+        ].join("\n"),
+      );
+      return;
+    }
+
+    if (arg === "list" || arg === "ls") {
+      try {
+        const codes = await getSupportedVsCurrencies();
+        await ctx.reply(formatCurrencyList(codes));
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        console.error("CoinGecko supported_vs_currencies failed:", message);
+        await ctx.reply(
+          "Could not fetch supported currencies from CoinGecko Pro right now. Try again in a moment.",
+        );
+      }
+      return;
+    }
+
+    const code = arg.split(/\s+/)[0] ?? "";
+    if (!code) {
+      await ctx.reply("Usage: /currency <code> (e.g. /currency eur)");
+      return;
+    }
+
+    try {
+      const supported = await isSupportedVsCurrency(code);
+      if (!supported) {
+        await ctx.reply(
+          [
+            `"${code.toUpperCase()}" is not a CoinGecko vs currency.`,
+            "See /currency list for supported codes. Default remains USD.",
+          ].join("\n"),
+        );
+        return;
+      }
+      const saved = await setUserCurrency(userId, code);
+      const priceBlock = await solPriceBlock(saved);
+      await ctx.reply(
+        [
+          `Preferred fiat set to ${saved.toUpperCase()}.`,
+          "Used for /price, /rewards, and reward notifications.",
+          "",
+          priceBlock,
+        ].join("\n"),
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error("Currency preference update failed:", message);
+      await ctx.reply(`Could not update currency preference: ${message}`);
+    }
   });
 
   bot.command("addwallet", async (ctx) => {
@@ -221,14 +322,15 @@ export function createBot(token: string): Telegraf {
       }
     }
 
+    const currency = await getUserCurrency(userId);
     await ctx.reply(
       wallets.length === 1
-        ? "Building rewards report (this can take a minute)…"
-        : `Building rewards report for ${wallets.length} wallets (this can take a minute)…`,
+        ? `Building rewards report in ${currency.toUpperCase()} (this can take a minute)…`
+        : `Building rewards report for ${wallets.length} wallets in ${currency.toUpperCase()} (this can take a minute)…`,
     );
 
     try {
-      const report = await buildRewardsReport(wallets);
+      const report = await buildRewardsReport(wallets, undefined, currency);
       await ctx.reply(formatRewardsReport(report));
     } catch (err) {
       const message =
@@ -255,10 +357,16 @@ export function createBot(token: string): Telegraf {
 
     const arg = commandArg(ctx.message.text).toLowerCase();
     const wallets = await listWallets(userId);
+    const currency = await getUserCurrency(userId);
 
     if (!arg || arg === "status") {
       const state = await getNotifyState(userId);
-      await ctx.reply(formatNotifyStatus(state, wallets.length));
+      await ctx.reply(
+        [
+          formatNotifyStatus(state, wallets.length),
+          `Reward fiat: ${currency.toUpperCase()} (change with /currency)`,
+        ].join("\n"),
+      );
       return;
     }
 
@@ -273,10 +381,11 @@ export function createBot(token: string): Telegraf {
       await ctx.reply(
         [
           "Staking notifications enabled.",
-          "You will be alerted on new epoch inflation rewards (with CoinGecko USD) and stake activate/deactivate.",
+          `You will be alerted on new epoch inflation rewards (with CoinGecko ${currency.toUpperCase()}) and stake activate/deactivate.`,
           "The next background poll baselines your current stake state silently (no backlog spam).",
           "",
           formatNotifyStatus(state, wallets.length),
+          `Reward fiat: ${currency.toUpperCase()} (change with /currency)`,
         ].join("\n"),
       );
       return;
