@@ -1,10 +1,12 @@
 import { Connection, PublicKey, type InflationReward } from "@solana/web3.js";
 import {
-  getSolUsdPrice,
-  getSolUsdPricesOnDates,
+  formatFiatAmount,
+  getSolFiatPrice,
+  getSolFiatPricesOnDates,
   toIsoDateUtc,
 } from "./coingecko.js";
 import { config } from "./config.js";
+import { DEFAULT_FIAT } from "./currency.js";
 import {
   discoverStakeAccounts,
   formatSolAmount,
@@ -25,14 +27,15 @@ export type EpochRewardRow = {
   dateIso: string;
   lamports: number;
   sol: number;
-  usdThen: number | null;
-  usdNow: number;
-  priceThenUsd: number | null;
-  priceNowUsd: number;
+  fiatThen: number | null;
+  fiatNow: number;
+  priceThen: number | null;
+  priceNow: number;
 };
 
 export type RewardsReport = {
   wallets: string[];
+  currency: string;
   stakeAccountCount: number;
   epochsScanned: number;
   firstEpoch: number;
@@ -40,9 +43,9 @@ export type RewardsReport = {
   rows: EpochRewardRow[];
   totalLamports: number;
   totalSol: number;
-  totalUsdThen: number | null;
-  totalUsdNow: number;
-  priceNowUsd: number;
+  totalFiatThen: number | null;
+  totalFiatNow: number;
+  priceNow: number;
 };
 
 function connection(): Connection {
@@ -73,22 +76,6 @@ function formatRewardSol(sol: number): string {
   return sol.toLocaleString("en-US", {
     minimumFractionDigits: 0,
     maximumFractionDigits: 9,
-  });
-}
-
-function formatUsd(amount: number): string {
-  const abs = Math.abs(amount);
-  let fractionDigits = 2;
-  if (abs > 0 && abs < 0.0001) {
-    fractionDigits = 6;
-  } else if (abs > 0 && abs < 0.01) {
-    fractionDigits = 4;
-  }
-  return amount.toLocaleString("en-US", {
-    style: "currency",
-    currency: "USD",
-    minimumFractionDigits: Math.min(2, fractionDigits),
-    maximumFractionDigits: fractionDigits,
   });
 }
 
@@ -157,11 +144,12 @@ async function resolveEpochDateIso(
 
 /**
  * Build an inflation-rewards report for one or more wallets across recent epochs.
- * Uses `@solana/web3.js` `getInflationReward` and CoinGecko Pro for every USD figure.
+ * Uses `@solana/web3.js` `getInflationReward` and CoinGecko Pro for every fiat figure.
  */
 export async function buildRewardsReport(
   walletAddresses: string[],
   epochsToScan: number = DEFAULT_REWARD_EPOCHS,
+  vsCurrency: string = DEFAULT_FIAT,
 ): Promise<RewardsReport> {
   const wallets = [...new Set(walletAddresses.map((w) => w.trim()).filter(Boolean))];
   if (wallets.length === 0) {
@@ -173,6 +161,7 @@ export async function buildRewardsReport(
     }
   }
 
+  const currency = vsCurrency.trim().toLowerCase() || DEFAULT_FIAT;
   const conn = connection();
   const epochInfo = await withRpc("reading epoch info", () => conn.getEpochInfo());
   const currentEpoch = epochInfo.epoch;
@@ -228,36 +217,37 @@ export async function buildRewardsReport(
     );
   }
 
-  const priceNow = await getSolUsdPrice();
-  const priceNowUsd = priceNow.usd;
-  const historical = await getSolUsdPricesOnDates([...dateByEpoch.values()]);
+  const quoteNow = await getSolFiatPrice(currency);
+  const priceNow = quoteNow.price;
+  const historical = await getSolFiatPricesOnDates([...dateByEpoch.values()], currency);
 
   const rows: EpochRewardRow[] = epochsWithRewards.map((epoch) => {
     const lamports = lamportsByEpoch.get(epoch) ?? 0;
     const sol = lamportsToSol(lamports);
     const dateIso = dateByEpoch.get(epoch)!;
-    const priceThenUsd = historical.get(dateIso) ?? null;
+    const priceThen = historical.get(dateIso) ?? null;
     return {
       epoch,
       dateIso,
       lamports,
       sol,
-      usdThen: priceThenUsd === null ? null : sol * priceThenUsd,
-      usdNow: sol * priceNowUsd,
-      priceThenUsd,
-      priceNowUsd,
+      fiatThen: priceThen === null ? null : sol * priceThen,
+      fiatNow: sol * priceNow,
+      priceThen,
+      priceNow,
     };
   });
 
   const totalLamports = rows.reduce((sum, row) => sum + row.lamports, 0);
   const totalSol = lamportsToSol(totalLamports);
-  const allThenPriced = rows.every((row) => row.usdThen !== null);
-  const totalUsdThen = allThenPriced
-    ? rows.reduce((sum, row) => sum + (row.usdThen ?? 0), 0)
+  const allThenPriced = rows.every((row) => row.fiatThen !== null);
+  const totalFiatThen = allThenPriced
+    ? rows.reduce((sum, row) => sum + (row.fiatThen ?? 0), 0)
     : null;
 
   return {
     wallets,
+    currency,
     stakeAccountCount: pubkeys.length,
     epochsScanned: lastEpoch - firstEpoch + 1,
     firstEpoch,
@@ -265,9 +255,9 @@ export async function buildRewardsReport(
     rows,
     totalLamports,
     totalSol,
-    totalUsdThen,
-    totalUsdNow: totalSol * priceNowUsd,
-    priceNowUsd,
+    totalFiatThen,
+    totalFiatNow: totalSol * priceNow,
+    priceNow,
   };
 }
 
@@ -276,14 +266,16 @@ export function formatRewardsReport(report: RewardsReport): string {
     report.wallets.length === 1
       ? shortAddress(report.wallets[0]!)
       : `${report.wallets.length} wallets`;
+  const pair = `SOL/${report.currency.toUpperCase()}`;
+  const fiatLabel = report.currency.toUpperCase();
 
   const lines = [
     `Rewards · ${walletLabel}`,
     `Stake accounts: ${report.stakeAccountCount} · Epochs ${report.firstEpoch}–${report.lastEpoch}`,
     `Total earned: ${formatRewardSol(report.totalSol)} SOL` +
-      (report.totalUsdThen !== null
-        ? ` · ${formatUsd(report.totalUsdThen)} then / ${formatUsd(report.totalUsdNow)} now`
-        : ` · ${formatUsd(report.totalUsdNow)} now`),
+      (report.totalFiatThen !== null
+        ? ` · ${formatFiatAmount(report.totalFiatThen, report.currency)} then / ${formatFiatAmount(report.totalFiatNow, report.currency)} now`
+        : ` · ${formatFiatAmount(report.totalFiatNow, report.currency)} now`),
     "",
   ];
 
@@ -295,22 +287,22 @@ export function formatRewardsReport(report: RewardsReport): string {
 
   if (report.rows.length === 0) {
     lines.push("No inflation rewards in the scanned epochs.");
-    lines.push(`Current SOL/USD: ${formatUsd(report.priceNowUsd)}`);
+    lines.push(`Current ${pair}: ${formatFiatAmount(report.priceNow, report.currency)}`);
     lines.push("Data by CoinGecko API");
     return lines.join("\n");
   }
 
-  lines.push("Epoch · Date · SOL · USD then · USD now");
+  lines.push(`Epoch · Date · SOL · ${fiatLabel} then · ${fiatLabel} now`);
   for (const row of report.rows) {
     const then =
-      row.usdThen === null ? "n/a" : formatUsd(row.usdThen);
+      row.fiatThen === null ? "n/a" : formatFiatAmount(row.fiatThen, report.currency);
     lines.push(
-      `${row.epoch} · ${row.dateIso} · ${formatRewardSol(row.sol)} · ${then} · ${formatUsd(row.usdNow)}`,
+      `${row.epoch} · ${row.dateIso} · ${formatRewardSol(row.sol)} · ${then} · ${formatFiatAmount(row.fiatNow, report.currency)}`,
     );
   }
 
   lines.push("");
-  lines.push(`SOL/USD now: ${formatUsd(report.priceNowUsd)}`);
+  lines.push(`${pair} now: ${formatFiatAmount(report.priceNow, report.currency)}`);
   lines.push("Data by CoinGecko API");
   return lines.join("\n");
 }

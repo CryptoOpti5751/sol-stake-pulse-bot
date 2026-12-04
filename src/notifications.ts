@@ -2,8 +2,9 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { Connection, PublicKey, type InflationReward } from "@solana/web3.js";
 import type { Telegraf } from "telegraf";
-import { getSolUsdPrice } from "./coingecko.js";
+import { formatFiatAmount, getSolFiatPrice } from "./coingecko.js";
 import { config } from "./config.js";
+import { DEFAULT_FIAT, getUserCurrency } from "./currency.js";
 import {
   discoverStakeAccounts,
   formatSolAmount,
@@ -49,8 +50,9 @@ export type NotifyEvent =
       stakePubkey: string;
       lamports: number;
       sol: number;
-      usdNow: number;
-      priceNowUsd: number;
+      fiatNow: number;
+      priceNow: number;
+      currency: string;
     }
   | {
       kind: "activated" | "deactivated";
@@ -252,22 +254,6 @@ function formatRewardSol(sol: number): string {
   });
 }
 
-function formatUsd(amount: number): string {
-  const abs = Math.abs(amount);
-  let fractionDigits = 2;
-  if (abs > 0 && abs < 0.0001) {
-    fractionDigits = 6;
-  } else if (abs > 0 && abs < 0.01) {
-    fractionDigits = 4;
-  }
-  return amount.toLocaleString("en-US", {
-    style: "currency",
-    currency: "USD",
-    minimumFractionDigits: Math.min(2, fractionDigits),
-    maximumFractionDigits: fractionDigits,
-  });
-}
-
 async function withRpc<T>(label: string, fn: () => Promise<T>): Promise<T> {
   try {
     return await fn();
@@ -411,10 +397,12 @@ async function detectRewardEvents(
   accountsByWallet: Map<string, StakeAccountSummary[]>,
   lastRewardEpoch: number | null,
   currentEpoch: number,
-  priceNowUsd: number,
+  priceNow: number,
+  currency: string,
 ): Promise<{ events: NotifyEvent[]; scannedThroughEpoch: number }> {
   const lastCompleted = Math.max(0, currentEpoch - 1);
   const scannedThroughEpoch = lastCompleted;
+  const vs = currency.trim().toLowerCase() || DEFAULT_FIAT;
 
   if (lastRewardEpoch !== null && lastRewardEpoch >= lastCompleted) {
     return { events: [], scannedThroughEpoch };
@@ -458,8 +446,9 @@ async function detectRewardEvents(
         stakePubkey,
         lamports: reward.amount,
         sol,
-        usdNow: sol * priceNowUsd,
-        priceNowUsd,
+        fiatNow: sol * priceNow,
+        priceNow,
+        currency: vs,
       });
     }
   }
@@ -490,17 +479,19 @@ export function formatNotifyEvents(events: NotifyEvent[]): string[] {
     for (const epoch of [...byEpoch.keys()].sort((a, b) => b - a)) {
       const epochEvents = byEpoch.get(epoch)!;
       const totalSol = epochEvents.reduce((sum, e) => sum + e.sol, 0);
-      const totalUsd = epochEvents.reduce((sum, e) => sum + e.usdNow, 0);
-      const price = epochEvents[0]!.priceNowUsd;
+      const totalFiat = epochEvents.reduce((sum, e) => sum + e.fiatNow, 0);
+      const price = epochEvents[0]!.priceNow;
+      const currency = epochEvents[0]!.currency;
+      const pair = `SOL/${currency.toUpperCase()}`;
       lines.push(
-        `Epoch ${epoch}: ${formatRewardSol(totalSol)} SOL · ${formatUsd(totalUsd)} now`,
+        `Epoch ${epoch}: ${formatRewardSol(totalSol)} SOL · ${formatFiatAmount(totalFiat, currency)} now`,
       );
       for (const event of epochEvents) {
         lines.push(
-          `  ${shortAddress(event.wallet)} / ${shortAddress(event.stakePubkey)}: ${formatRewardSol(event.sol)} SOL · ${formatUsd(event.usdNow)}`,
+          `  ${shortAddress(event.wallet)} / ${shortAddress(event.stakePubkey)}: ${formatRewardSol(event.sol)} SOL · ${formatFiatAmount(event.fiatNow, event.currency)}`,
         );
       }
-      lines.push(`SOL/USD: ${formatUsd(price)}`);
+      lines.push(`${pair}: ${formatFiatAmount(price, currency)}`);
     }
     lines.push("Data by CoinGecko API");
     messages.push(lines.join("\n"));
@@ -611,14 +602,16 @@ export async function pollUserNotifications(
       return { events: [], primedNow: true, state };
     }
 
-    const priceNow = await getSolUsdPrice();
+    const currency = await getUserCurrency(telegramUserId);
+    const quoteNow = await getSolFiatPrice(currency);
     const stakeEvents = detectStakeEvents(prior.stakes, accountsByWallet);
     const { events: rewardEvents, scannedThroughEpoch } = await detectRewardEvents(
       conn,
       accountsByWallet,
       prior.lastRewardEpoch,
       currentEpoch,
-      priceNow.usd,
+      quoteNow.price,
+      currency,
     );
 
     const events = [...rewardEvents, ...stakeEvents];
