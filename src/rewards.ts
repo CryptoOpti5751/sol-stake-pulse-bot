@@ -65,6 +65,28 @@ function shortAddress(address: string): string {
   return `${address.slice(0, 4)}…${address.slice(-4)}`;
 }
 
+/** Escape text for Telegram HTML parse mode. */
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function padLeft(text: string, width: number): string {
+  if (text.length >= width) {
+    return text;
+  }
+  return " ".repeat(width - text.length) + text;
+}
+
+function padRight(text: string, width: number): string {
+  if (text.length >= width) {
+    return text;
+  }
+  return text + " ".repeat(width - text.length);
+}
+
 /** SOL formatting that keeps sub-0.0001 rewards visible (up to lamport precision). */
 function formatRewardSol(sol: number): string {
   if (sol === 0) {
@@ -77,6 +99,38 @@ function formatRewardSol(sol: number): string {
     minimumFractionDigits: 0,
     maximumFractionDigits: 9,
   });
+}
+
+/**
+ * Build a fixed-width column table for Telegram monospace (`<pre>`).
+ * Columns: Epoch | Date | SOL | {FIAT} then | {FIAT} now
+ */
+function formatAlignedRewardsTable(report: RewardsReport): string {
+  const fiatLabel = report.currency.toUpperCase();
+  const headers = ["Epoch", "Date", "SOL", `${fiatLabel} then`, `${fiatLabel} now`];
+  const alignRight = [true, false, true, true, true];
+
+  const rows = report.rows.map((row) => [
+    String(row.epoch),
+    row.dateIso,
+    formatRewardSol(row.sol),
+    row.fiatThen === null ? "n/a" : formatFiatAmount(row.fiatThen, report.currency),
+    formatFiatAmount(row.fiatNow, report.currency),
+  ]);
+
+  const widths = headers.map((header, col) =>
+    Math.max(header.length, ...rows.map((row) => row[col]!.length)),
+  );
+
+  const formatRow = (cols: string[]): string =>
+    cols
+      .map((cell, col) =>
+        alignRight[col] ? padLeft(cell, widths[col]!) : padRight(cell, widths[col]!),
+      )
+      .join("  ");
+
+  const separator = widths.map((width) => "-".repeat(width)).join("  ");
+  return [formatRow(headers), separator, ...rows.map(formatRow)].join("\n");
 }
 
 async function withRpc<T>(label: string, fn: () => Promise<T>): Promise<T> {
@@ -261,48 +315,57 @@ export async function buildRewardsReport(
   };
 }
 
+/**
+ * Format a rewards report for Telegram.
+ * When rows exist, the epoch table is wrapped in `<pre>` for monospace column alignment —
+ * send with `parse_mode: "HTML"`.
+ */
 export function formatRewardsReport(report: RewardsReport): string {
   const walletLabel =
     report.wallets.length === 1
       ? shortAddress(report.wallets[0]!)
       : `${report.wallets.length} wallets`;
   const pair = `SOL/${report.currency.toUpperCase()}`;
-  const fiatLabel = report.currency.toUpperCase();
 
-  const lines = [
+  const headerLines = [
     `Rewards · ${walletLabel}`,
     `Stake accounts: ${report.stakeAccountCount} · Epochs ${report.firstEpoch}–${report.lastEpoch}`,
     `Total earned: ${formatRewardSol(report.totalSol)} SOL` +
       (report.totalFiatThen !== null
         ? ` · ${formatFiatAmount(report.totalFiatThen, report.currency)} then / ${formatFiatAmount(report.totalFiatNow, report.currency)} now`
         : ` · ${formatFiatAmount(report.totalFiatNow, report.currency)} now`),
-    "",
   ];
 
   if (report.stakeAccountCount === 0) {
-    lines.push("No stake accounts found for these wallets.");
-    lines.push("Data by CoinGecko API");
-    return lines.join("\n");
+    return [
+      ...headerLines,
+      "",
+      "No stake accounts found for these wallets.",
+      "Data by CoinGecko API",
+    ]
+      .map(escapeHtml)
+      .join("\n");
   }
 
   if (report.rows.length === 0) {
-    lines.push("No inflation rewards in the scanned epochs.");
-    lines.push(`Current ${pair}: ${formatFiatAmount(report.priceNow, report.currency)}`);
-    lines.push("Data by CoinGecko API");
-    return lines.join("\n");
+    return [
+      ...headerLines,
+      "",
+      "No inflation rewards in the scanned epochs.",
+      `Current ${pair}: ${formatFiatAmount(report.priceNow, report.currency)}`,
+      "Data by CoinGecko API",
+    ]
+      .map(escapeHtml)
+      .join("\n");
   }
 
-  lines.push(`Epoch · Date · SOL · ${fiatLabel} then · ${fiatLabel} now`);
-  for (const row of report.rows) {
-    const then =
-      row.fiatThen === null ? "n/a" : formatFiatAmount(row.fiatThen, report.currency);
-    lines.push(
-      `${row.epoch} · ${row.dateIso} · ${formatRewardSol(row.sol)} · ${then} · ${formatFiatAmount(row.fiatNow, report.currency)}`,
-    );
-  }
-
-  lines.push("");
-  lines.push(`${pair} now: ${formatFiatAmount(report.priceNow, report.currency)}`);
-  lines.push("Data by CoinGecko API");
-  return lines.join("\n");
+  const table = formatAlignedRewardsTable(report);
+  return [
+    ...headerLines.map(escapeHtml),
+    "",
+    `<pre>${escapeHtml(table)}</pre>`,
+    "",
+    escapeHtml(`${pair} now: ${formatFiatAmount(report.priceNow, report.currency)}`),
+    escapeHtml("Data by CoinGecko API"),
+  ].join("\n");
 }

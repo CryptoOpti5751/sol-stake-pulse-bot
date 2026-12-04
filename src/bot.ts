@@ -331,7 +331,7 @@ export function createBot(token: string): Telegraf {
 
     try {
       const report = await buildRewardsReport(wallets, undefined, currency);
-      await ctx.reply(formatRewardsReport(report));
+      await ctx.reply(formatRewardsReport(report), { parse_mode: "HTML" });
     } catch (err) {
       const message =
         err instanceof StakeRpcError
