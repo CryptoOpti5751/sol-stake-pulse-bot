@@ -56,7 +56,7 @@ Open the bot in Telegram and send `/start` or `/price`. You should see the curre
 | `/addwallet <solana_address>` | Validate base58 pubkey and store for this Telegram user |
 | `/removewallet <solana_address>` | Remove a tracked wallet for this Telegram user |
 | `/wallets` | List wallets tracked for this Telegram user |
-| `/stakes [solana_address]` | Discover stake accounts (all states) for tracked wallets, or one address |
+| `/stakes [solana_address] [options]` | Discover stake accounts for tracked wallets, or one address. Options: `state:<...>`, `validator:<text>`, `sort:<highest\|lowest\|validator\|validator_desc>` |
 | `/rewards [solana_address]` | Lifetime inflation rewards (incl. inactive/closed stake accounts) with SOL + fiat then/now; inline **Show older** / **Show newer** paging and **Export CSV** |
 | `/notify [on\|off\|status]` | Enable, disable, or show staking notification status |
 | `/help` | Short command list |
@@ -64,6 +64,21 @@ Open the bot in Telegram and send `/start` or `/price`. You should see the curre
 Wallet state is stored in `data/wallets.json` (gitignored), keyed by Telegram user id. Notification prefs and last-seen stake/reward state live in `data/notifications.json`. Fiat preference lives in `data/currency.json`. Rewards paging/CSV sessions live in `data/rewards-sessions.json` with detail caches in `data/rewards-cache/` (same directory; default USD when unset).
 
 `/stakes` queries `SOLANA_RPC_URL` with `@solana/web3.js`, aggregates account counts and SOL balances per wallet by state (`active`, `activating`, `deactivating`, `inactive`), and returns a clear error if the RPC call fails.
+
+### `/stakes` filter + sort examples
+
+- Backward-compatible default (all tracked wallets):  
+  `/stakes`
+- Single wallet (backward-compatible):  
+  `/stakes <solana_address>`
+- Active stake only, highest stake first:  
+  `/stakes state:active sort:highest`
+- Inactive + deactivating stakes only, lowest stake first:  
+  `/stakes state:inactive,deactivating sort:lowest`
+- Validator filter (substring on validator vote address), A→Z by validator:  
+  `/stakes validator:Jito sort:validator`
+- Single wallet + validator filter + validator Z→A:  
+  `/stakes <solana_address> validator:vote sort:validator_desc`
 
 `/rewards` pulls **lifetime** authority rewards from the free [Vortex](https://api.vx.tools/llms.txt) API (`/stake/authority/rewards`, role `withdrawer`, falling back to `staker`). That stream includes stake accounts that are now inactive or closed. The bot aggregates every epoch’s SOL, shows a lifetime total (SOL + fiat now), lists the most recent ~15 reward epochs as compact two-line blocks with fiat then/now, and caps the message so Telegram limits are respected. When more epochs exist, an inline **Show older** button pages backward in ~15-epoch batches (**Show newer** walks back toward the latest); the lifetime header/totals stay fixed. **Export CSV** always appears and sends a Telegram document of the full per-`(epoch, stakeAccount)` history (plus useful Vortex columns). Paging/CSV use short opaque callback tokens with a server-side session under `data/rewards-sessions.json` (detail cache in `data/rewards-cache/`). Every fiat figure is still from CoinGecko Pro. No Vortex API key is required.
 
