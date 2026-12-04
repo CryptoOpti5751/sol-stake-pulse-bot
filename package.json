@@ -1,0 +1,27 @@
+{
+  "name": "sol-stake-pulse-bot",
+  "version": "0.1.0",
+  "description": "Telegram bot that tracks Solana native staking rewards (Long Tail hackathon)",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "dev": "tsx src/index.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@coingecko/coingecko-typescript": "^9.1.0",
+    "dotenv": "^18.0.10",
+    "telegraf": "^4.16.3"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
+  }
+}
