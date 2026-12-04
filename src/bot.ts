@@ -1,3 +1,4 @@
+import { createReadStream } from "node:fs";
 import { Telegraf } from "telegraf";
 import {
   formatSolFiatLine,
@@ -12,10 +13,20 @@ import {
   setNotifyEnabled,
 } from "./notifications.js";
 import {
+  buildRewardsCsv,
   buildRewardsReport,
+  buildRewardsReportPage,
   formatRewardsReport,
+  rewardsInlineKeyboard,
   VortexRewardsError,
 } from "./rewards.js";
+import {
+  createRewardsSession,
+  deleteRewardsSession,
+  getRewardsSession,
+  reserveRewardsSessionSlot,
+  walletsFingerprint,
+} from "./rewards-session.js";
 import {
   formatStakesReport,
   StakeRpcError,
@@ -35,7 +46,7 @@ const HELP = [
   "/removewallet <solana_address> — stop tracking a wallet",
   "/wallets — list wallets you are tracking",
   "/stakes [solana_address] — stake accounts for your wallets (or one address)",
-  "/rewards [solana_address] — lifetime inflation rewards (incl. inactive/closed) with fiat then/now",
+  "/rewards [solana_address] — lifetime inflation rewards (incl. inactive/closed) with fiat then/now; Show older / Export CSV buttons",
   "/notify [on|off|status] — enable, disable, or check staking notifications",
 ].join("\n");
 
@@ -330,10 +341,46 @@ export function createBot(token: string): Telegraf {
         : `Fetching lifetime staking rewards for ${wallets.length} wallets in ${currency.toUpperCase()} (Vortex; can take a while)…`,
     );
 
+    let reservedSessionId: string | null = null;
     try {
-      const report = await buildRewardsReport(wallets, undefined, currency);
-      await ctx.reply(formatRewardsReport(report), { parse_mode: "HTML" });
+      const slot = await reserveRewardsSessionSlot();
+      reservedSessionId = slot.id;
+      const { report, bundle } = await buildRewardsReport(
+        wallets,
+        undefined,
+        currency,
+        slot.detailPath,
+      );
+      const session = await createRewardsSession({
+        id: slot.id,
+        userId,
+        wallets: bundle.wallets,
+        currency: report.currency,
+        rolesUsed: bundle.rolesUsed,
+        stakeAccountCount: bundle.stakeAccountCount,
+        epochLamports: bundle.epochLamports,
+        totalLamports: bundle.totalLamports,
+        totalSol: report.totalSol,
+        totalFiatNow: report.totalFiatNow,
+        priceNow: report.priceNow,
+        detailPath: bundle.detailPath,
+        detailRowCount: bundle.detailRowCount,
+      });
+      reservedSessionId = null;
+
+      await ctx.reply(formatRewardsReport(report), {
+        parse_mode: "HTML",
+        reply_markup: rewardsInlineKeyboard(
+          session.id,
+          report.pageOffset,
+          report.hasOlder,
+          report.hasNewer,
+        ),
+      });
     } catch (err) {
+      if (reservedSessionId) {
+        await deleteRewardsSession(reservedSessionId).catch(() => undefined);
+      }
       const message =
         err instanceof VortexRewardsError || err instanceof StakeRpcError
           ? err.message
@@ -346,6 +393,116 @@ export function createBot(token: string): Telegraf {
           ? message
           : `Could not build rewards report right now: ${message}`,
       );
+    }
+  });
+
+  // Short opaque callback tokens: rp:{id}:{page} (paginate) / rc:{id} (CSV).
+  bot.action(/^rp:([A-Za-z0-9_-]+):(\d+)$/, async (ctx) => {
+    const userId = requireUserId(ctx);
+    if (userId === null) {
+      await ctx.answerCbQuery("Could not identify your Telegram user.");
+      return;
+    }
+
+    const sessionId = ctx.match[1] ?? "";
+    const pageOffset = Number(ctx.match[2] ?? "0");
+    if (!sessionId || !Number.isInteger(pageOffset) || pageOffset < 0) {
+      await ctx.answerCbQuery("Invalid rewards page.");
+      return;
+    }
+
+    const session = await getRewardsSession(sessionId);
+    if (!session || session.userId !== userId) {
+      await ctx.answerCbQuery("Rewards session expired. Run /rewards again.");
+      return;
+    }
+
+    try {
+      await ctx.answerCbQuery(pageOffset === 0 ? "Showing newest…" : "Loading older epochs…");
+      const report = await buildRewardsReportPage(
+        {
+          wallets: session.wallets,
+          rolesUsed: session.rolesUsed,
+          stakeAccountCount: session.stakeAccountCount,
+          epochLamports: session.epochLamports,
+          totalLamports: session.totalLamports,
+        },
+        session.currency,
+        pageOffset,
+        undefined,
+        session.priceNow,
+      );
+
+      await ctx.editMessageText(formatRewardsReport(report), {
+        parse_mode: "HTML",
+        reply_markup: rewardsInlineKeyboard(
+          session.id,
+          report.pageOffset,
+          report.hasOlder,
+          report.hasNewer,
+        ),
+      });
+    } catch (err) {
+      const message =
+        err instanceof VortexRewardsError
+          ? err.message
+          : err instanceof Error
+            ? err.message
+            : String(err);
+      console.error("Rewards page callback failed:", message);
+      try {
+        await ctx.answerCbQuery("Could not load that page.", { show_alert: true });
+      } catch {
+        // already answered
+      }
+      await ctx.reply(`Could not load rewards page: ${message}`);
+    }
+  });
+
+  bot.action(/^rc:([A-Za-z0-9_-]+)$/, async (ctx) => {
+    const userId = requireUserId(ctx);
+    if (userId === null) {
+      await ctx.answerCbQuery("Could not identify your Telegram user.");
+      return;
+    }
+
+    const sessionId = ctx.match[1] ?? "";
+    const session = await getRewardsSession(sessionId);
+    if (!session || session.userId !== userId) {
+      await ctx.answerCbQuery("Rewards session expired. Run /rewards again.", {
+        show_alert: true,
+      });
+      return;
+    }
+
+    try {
+      await ctx.answerCbQuery("Building CSV…");
+      const csv = await buildRewardsCsv(
+        session.detailPath,
+        walletsFingerprint(session.wallets),
+      );
+      await ctx.replyWithDocument(
+        {
+          source: createReadStream(csv.filePath),
+          filename: csv.filename,
+        },
+        {
+          caption: `Lifetime rewards CSV · ${csv.rowCount.toLocaleString("en-US")} rows · ${session.detailRowCount.toLocaleString("en-US")} Vortex rows cached`,
+        },
+      );
+    } catch (err) {
+      const message =
+        err instanceof VortexRewardsError
+          ? err.message
+          : err instanceof Error
+            ? err.message
+            : String(err);
+      console.error("Rewards CSV export failed:", message);
+      try {
+        await ctx.answerCbQuery(message.slice(0, 180), { show_alert: true });
+      } catch {
+        await ctx.reply(`Could not export rewards CSV: ${message}`);
+      }
     }
   });
 

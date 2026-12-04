@@ -28,7 +28,7 @@ cp env.example .env
 | `TELEGRAM_BOT_TOKEN` | yes | BotFather token |
 | `COINGECKO_API_KEY` | yes | CoinGecko Pro / Analyst key (`x-cg-pro-api-key`) |
 | `SOLANA_RPC_URL` | no | Solana JSON-RPC URL for stake discovery and notification polls (default `https://api.mainnet-beta.solana.com`) |
-| `WALLET_DATA_DIR` | no | Directory for `wallets.json`, `notifications.json`, and `currency.json` (default `./data`) |
+| `WALLET_DATA_DIR` | no | Directory for `wallets.json`, `notifications.json`, `currency.json`, and rewards session cache (default `./data`) |
 | `NOTIFY_POLL_INTERVAL_MS` | no | Background notification poll interval in ms (default `300000` = 5 minutes) |
 
 ## Run
@@ -57,15 +57,15 @@ Open the bot in Telegram and send `/start` or `/price`. You should see the curre
 | `/removewallet <solana_address>` | Remove a tracked wallet for this Telegram user |
 | `/wallets` | List wallets tracked for this Telegram user |
 | `/stakes [solana_address]` | Discover stake accounts (all states) for tracked wallets, or one address |
-| `/rewards [solana_address]` | Lifetime inflation rewards (incl. inactive/closed stake accounts) with SOL + fiat then/now |
+| `/rewards [solana_address]` | Lifetime inflation rewards (incl. inactive/closed stake accounts) with SOL + fiat then/now; inline **Show older** / **Show newer** paging and **Export CSV** |
 | `/notify [on\|off\|status]` | Enable, disable, or show staking notification status |
 | `/help` | Short command list |
 
-Wallet state is stored in `data/wallets.json` (gitignored), keyed by Telegram user id. Notification prefs and last-seen stake/reward state live in `data/notifications.json`. Fiat preference lives in `data/currency.json` (same directory; default USD when unset).
+Wallet state is stored in `data/wallets.json` (gitignored), keyed by Telegram user id. Notification prefs and last-seen stake/reward state live in `data/notifications.json`. Fiat preference lives in `data/currency.json`. Rewards paging/CSV sessions live in `data/rewards-sessions.json` with detail caches in `data/rewards-cache/` (same directory; default USD when unset).
 
 `/stakes` queries `SOLANA_RPC_URL` with `@solana/web3.js`, aggregates account counts and SOL balances per wallet by state (`active`, `activating`, `deactivating`, `inactive`), and returns a clear error if the RPC call fails.
 
-`/rewards` pulls **lifetime** authority rewards from the free [Vortex](https://api.vx.tools/llms.txt) API (`/stake/authority/rewards`, role `withdrawer`, falling back to `staker`). That stream includes stake accounts that are now inactive or closed. The bot aggregates every epoch’s SOL, shows a lifetime total (SOL + fiat now), lists the most recent ~15 reward epochs as compact two-line blocks with fiat then/now, and caps the message so Telegram limits are respected. Every fiat figure is still from CoinGecko Pro. No Vortex API key is required.
+`/rewards` pulls **lifetime** authority rewards from the free [Vortex](https://api.vx.tools/llms.txt) API (`/stake/authority/rewards`, role `withdrawer`, falling back to `staker`). That stream includes stake accounts that are now inactive or closed. The bot aggregates every epoch’s SOL, shows a lifetime total (SOL + fiat now), lists the most recent ~15 reward epochs as compact two-line blocks with fiat then/now, and caps the message so Telegram limits are respected. When more epochs exist, an inline **Show older** button pages backward in ~15-epoch batches (**Show newer** walks back toward the latest); the lifetime header/totals stay fixed. **Export CSV** always appears and sends a Telegram document of the full per-`(epoch, stakeAccount)` history (plus useful Vortex columns). Paging/CSV use short opaque callback tokens with a server-side session under `data/rewards-sessions.json` (detail cache in `data/rewards-cache/`). Every fiat figure is still from CoinGecko Pro. No Vortex API key is required.
 
 `/notify on` starts a background poll of your saved wallets. The first poll baselines silently; later polls Telegram you for new epoch inflation rewards (SOL + CoinGecko fiat now), stake activated, and stake deactivated / unstaked.
 
@@ -100,7 +100,8 @@ src/
   wallets.ts        # per-user wallet JSON store + pubkey validation
   currency.ts       # per-user fiat preference JSON store (default usd)
   stakes.ts         # Solana stake account discovery + formatting
-  rewards.ts        # lifetime inflation rewards (Vortex authority stream + CoinGecko fiat)
+  rewards.ts         # lifetime Vortex rewards report + CSV (CoinGecko fiat on shown pages)
+  rewards-session.ts # short-lived /rewards paging + CSV session JSON store
   notifications.ts  # notify prefs, last-seen state, background poller
   coingecko.ts      # Pro SOL fiat helpers (current + historical + supported list)
   config.ts         # env loading
