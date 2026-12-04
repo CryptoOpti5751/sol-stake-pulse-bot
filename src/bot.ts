@@ -1,6 +1,10 @@
 import { Telegraf } from "telegraf";
 import { formatSolUsdLine, getSolUsdPrice } from "./coingecko.js";
 import {
+  buildRewardsReport,
+  formatRewardsReport,
+} from "./rewards.js";
+import {
   formatStakesReport,
   StakeRpcError,
   summarizeWalletStakes,
@@ -16,8 +20,9 @@ const HELP = [
   "/removewallet <solana_address> — stop tracking a wallet",
   "/wallets — list wallets you are tracking",
   "/stakes [solana_address] — stake accounts for your wallets (or one address)",
+  "/rewards [solana_address] — inflation rewards with USD then/now (CoinGecko Pro)",
   "",
-  "Coming soon: epoch rewards, notifications.",
+  "Coming soon: notifications for new epoch rewards and stake changes.",
 ].join("\n");
 
 function commandArg(text: string | undefined): string {
@@ -182,6 +187,57 @@ export function createBot(token: string): Telegraf {
         err instanceof StakeRpcError
           ? message
           : `Could not discover stake accounts right now: ${message}`,
+      );
+    }
+  });
+
+  bot.command("rewards", async (ctx) => {
+    const userId = requireUserId(ctx);
+    if (userId === null) {
+      await ctx.reply("Could not identify your Telegram user.");
+      return;
+    }
+
+    const arg = commandArg(ctx.message.text);
+    let wallets: string[];
+
+    if (arg) {
+      if (!isValidSolanaAddress(arg)) {
+        await ctx.reply("That does not look like a valid Solana base58 pubkey.");
+        return;
+      }
+      wallets = [arg.trim()];
+    } else {
+      wallets = await listWallets(userId);
+      if (wallets.length === 0) {
+        await ctx.reply(
+          "No wallets yet. Add one with /addwallet <solana_address>, or pass an address: /rewards <solana_address>",
+        );
+        return;
+      }
+    }
+
+    await ctx.reply(
+      wallets.length === 1
+        ? "Building rewards report (this can take a minute)…"
+        : `Building rewards report for ${wallets.length} wallets (this can take a minute)…`,
+    );
+
+    try {
+      const report = await buildRewardsReport(wallets);
+      await ctx.reply(formatRewardsReport(report));
+    } catch (err) {
+      const message =
+        err instanceof StakeRpcError
+          ? err.message
+          : err instanceof Error
+            ? err.message
+            : String(err);
+      console.error("Rewards report failed:", message);
+      await ctx.reply(
+        err instanceof StakeRpcError
+          ? message
+          : `Could not build rewards report right now: ${message}`,
       );
     }
   });
