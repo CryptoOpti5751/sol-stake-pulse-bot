@@ -38,6 +38,18 @@ export type WalletStakeSummary = {
   balancesSol: Record<StakeActivationState, number>;
 };
 
+export type StakesSortMode =
+  | "stake_desc"
+  | "stake_asc"
+  | "validator_asc"
+  | "validator_desc";
+
+export type StakesReportOptions = {
+  validatorQuery?: string;
+  states?: StakeActivationState[];
+  sort?: StakesSortMode;
+};
+
 export class StakeRpcError extends Error {
   constructor(message: string, options?: { cause?: unknown }) {
     super(message, options);
@@ -300,4 +312,133 @@ export function formatStakesReport(summaries: WalletStakeSummary[]): string {
   ].join("\n");
 
   return header + blocks.join("\n\n");
+}
+
+function applyStakesReportOptions(
+  summary: WalletStakeSummary,
+  options: StakesReportOptions,
+): WalletStakeSummary {
+  const normalizedValidator = options.validatorQuery?.trim().toLowerCase() ?? "";
+  const stateFilter = new Set(options.states ?? []);
+  const shouldFilterState = stateFilter.size > 0;
+
+  const filtered = summary.accounts.filter((account) => {
+    if (shouldFilterState && !stateFilter.has(account.state)) {
+      return false;
+    }
+    if (!normalizedValidator) {
+      return true;
+    }
+    return (account.voter ?? "").toLowerCase().includes(normalizedValidator);
+  });
+
+  const sorted = [...filtered];
+  switch (options.sort) {
+    case "stake_asc":
+      sorted.sort((a, b) => a.lamports - b.lamports);
+      break;
+    case "validator_asc":
+      sorted.sort((a, b) => (a.voter ?? "").localeCompare(b.voter ?? "") || b.lamports - a.lamports);
+      break;
+    case "validator_desc":
+      sorted.sort((a, b) => (b.voter ?? "").localeCompare(a.voter ?? "") || b.lamports - a.lamports);
+      break;
+    case "stake_desc":
+    default:
+      sorted.sort((a, b) => b.lamports - a.lamports);
+      break;
+  }
+
+  const counts = emptyCounts();
+  const balancesSol = emptyBalances();
+  let totalLamports = 0;
+  for (const account of sorted) {
+    counts[account.state] += 1;
+    balancesSol[account.state] += account.sol;
+    totalLamports += account.lamports;
+  }
+
+  return {
+    wallet: summary.wallet,
+    accounts: sorted,
+    totalLamports,
+    totalSol: lamportsToSol(totalLamports),
+    counts,
+    balancesSol,
+  };
+}
+
+function describeReportOptions(options: StakesReportOptions): string {
+  const pieces: string[] = [];
+  if (options.validatorQuery) {
+    pieces.push(`validator contains "${options.validatorQuery}"`);
+  }
+  if (options.states && options.states.length > 0) {
+    pieces.push(`states: ${options.states.join(", ")}`);
+  }
+  if (options.sort) {
+    const label =
+      options.sort === "stake_desc"
+        ? "highest stake first"
+        : options.sort === "stake_asc"
+          ? "lowest stake first"
+          : options.sort === "validator_asc"
+            ? "validator A→Z"
+            : "validator Z→A";
+    pieces.push(`sorted: ${label}`);
+  }
+  if (pieces.length === 0) {
+    return "";
+  }
+  return `Filters: ${pieces.join(" · ")}`;
+}
+
+function formatWalletStakeAccounts(summary: WalletStakeSummary): string[] {
+  const lines: string[] = [];
+  const maxRows = 12;
+  const rows = summary.accounts.slice(0, maxRows);
+  for (const account of rows) {
+    const validator = account.voter ? shortAddress(account.voter) : "none";
+    lines.push(
+      `  - ${formatSolAmount(account.sol)} SOL · ${account.state} · validator ${validator} · ${shortAddress(account.pubkey)}`,
+    );
+  }
+  if (summary.accounts.length > maxRows) {
+    lines.push(`  … ${summary.accounts.length - maxRows} more matching account(s).`);
+  }
+  return lines;
+}
+
+export function formatStakesReportWithOptions(
+  summaries: WalletStakeSummary[],
+  options: StakesReportOptions,
+): string {
+  const filteredSummaries = summaries.map((summary) => applyStakesReportOptions(summary, options));
+  const walletBlocks: string[] = [];
+
+  for (const summary of filteredSummaries) {
+    const block: string[] = [
+      `Wallet ${shortAddress(summary.wallet)}`,
+      `Matches: ${summary.accounts.length} · Total: ${formatSolAmount(summary.totalSol)} SOL`,
+    ];
+    if (summary.accounts.length === 0) {
+      block.push("No stake accounts match this filter.");
+    } else {
+      block.push(...formatWalletStakeAccounts(summary));
+    }
+    walletBlocks.push(block.join("\n"));
+  }
+
+  const totalAccounts = filteredSummaries.reduce((n, s) => n + s.accounts.length, 0);
+  const totalSol = filteredSummaries.reduce((n, s) => n + s.totalSol, 0);
+  const headerLines = [
+    `Stake results (${filteredSummaries.length} wallets)`,
+    `Matching accounts: ${totalAccounts} · Matching SOL: ${formatSolAmount(totalSol)}`,
+  ];
+  const filterLine = describeReportOptions(options);
+  if (filterLine) {
+    headerLines.push(filterLine);
+  }
+
+  return `${headerLines.join("\n")}\n\n${walletBlocks.join("\n\n")}`;
 }

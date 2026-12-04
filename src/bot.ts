@@ -28,7 +28,11 @@ import {
   walletsFingerprint,
 } from "./rewards-session.js";
 import {
+  formatStakesReportWithOptions,
   formatStakesReport,
+  type StakesReportOptions,
+  type StakesSortMode,
+  type StakeActivationState,
   StakeRpcError,
   summarizeWalletStakes,
   type WalletStakeSummary,
@@ -45,7 +49,7 @@ const HELP = [
   "/addwallet <solana_address> — track a wallet for your Telegram user",
   "/removewallet <solana_address> — stop tracking a wallet",
   "/wallets — list wallets you are tracking",
-  "/stakes [solana_address] — stake accounts for your wallets (or one address)",
+  "/stakes [solana_address] [options] — stake accounts for your wallets (or one address); options: state, validator, sort",
   "/rewards [solana_address] — lifetime inflation rewards (incl. inactive/closed) with fiat then/now; Show older / Export CSV buttons",
   "/notify [on|off|status] — enable, disable, or check staking notifications",
 ].join("\n");
@@ -56,6 +60,132 @@ function commandArg(text: string | undefined): string {
   }
   const parts = text.trim().split(/\s+/);
   return parts.slice(1).join(" ").trim();
+}
+
+type StakesCommandParseResult =
+  | {
+      ok: true;
+      walletArg: string | null;
+      options: StakesReportOptions | null;
+    }
+  | {
+      ok: false;
+      error: string;
+    };
+
+const STAKE_OPTION_USAGE = [
+  "Usage:",
+  "/stakes [solana_address]",
+  "/stakes [solana_address] [state:active|inactive|activating|deactivating] [validator:<text>] [sort:highest|lowest|validator|validator_desc]",
+  "",
+  "Examples:",
+  "/stakes",
+  "/stakes Fh3...AbC",
+  "/stakes state:active sort:highest",
+  "/stakes validator:Jito sort:validator",
+].join("\n");
+
+function parseStakeStates(raw: string): StakeActivationState[] | null {
+  const map = new Map<string, StakeActivationState>([
+    ["active", "active"],
+    ["activating", "activating"],
+    ["deactivating", "deactivating"],
+    ["inactive", "inactive"],
+  ]);
+  const states = raw
+    .split(",")
+    .map((part) => part.trim().toLowerCase())
+    .filter(Boolean)
+    .map((part) => map.get(part) ?? null);
+  if (states.length === 0 || states.some((state) => state === null)) {
+    return null;
+  }
+  return [...new Set(states)] as StakeActivationState[];
+}
+
+function parseStakeSort(raw: string): StakesSortMode | null {
+  const normalized = raw.trim().toLowerCase();
+  if (["highest", "desc", "stake_desc", "stake", "amount"].includes(normalized)) {
+    return "stake_desc";
+  }
+  if (["lowest", "asc", "stake_asc"].includes(normalized)) {
+    return "stake_asc";
+  }
+  if (["validator", "validator_asc", "name"].includes(normalized)) {
+    return "validator_asc";
+  }
+  if (["validator_desc", "validator_z", "validator_za"].includes(normalized)) {
+    return "validator_desc";
+  }
+  return null;
+}
+
+function parseStakesCommand(arg: string): StakesCommandParseResult {
+  const trimmed = arg.trim();
+  if (!trimmed) {
+    return { ok: true, walletArg: null, options: null };
+  }
+
+  const tokens = trimmed.split(/\s+/);
+  let walletArg: string | null = null;
+  const options: StakesReportOptions = {};
+  let sawOption = false;
+
+  for (const token of tokens) {
+    const [rawKey, ...valueParts] = token.split(/[:=]/);
+    const key = rawKey?.trim().toLowerCase() ?? "";
+    const value = valueParts.join(":").trim();
+
+    if ((key === "state" || key === "status") && value) {
+      const states = parseStakeStates(value);
+      if (!states) {
+        return {
+          ok: false,
+          error: 'Invalid state filter. Use e.g. "state:active" or "state:active,inactive".',
+        };
+      }
+      options.states = states;
+      sawOption = true;
+      continue;
+    }
+
+    if ((key === "validator" || key === "val") && value) {
+      options.validatorQuery = value;
+      sawOption = true;
+      continue;
+    }
+
+    if (key === "sort" && value) {
+      const sort = parseStakeSort(value);
+      if (!sort) {
+        return {
+          ok: false,
+          error:
+            'Invalid sort option. Use "sort:highest", "sort:lowest", "sort:validator", or "sort:validator_desc".',
+        };
+      }
+      options.sort = sort;
+      sawOption = true;
+      continue;
+    }
+
+    if (!walletArg && isValidSolanaAddress(token)) {
+      walletArg = token.trim();
+      continue;
+    }
+
+    if (!sawOption && tokens.length === 1) {
+      return { ok: false, error: "That does not look like a valid Solana base58 pubkey." };
+    }
+
+    return { ok: false, error: `Unrecognized /stakes argument "${token}".\n\n${STAKE_OPTION_USAGE}` };
+  }
+
+  return {
+    ok: true,
+    walletArg,
+    options: sawOption ? options : null,
+  };
 }
 
 function requireUserId(ctx: { from?: { id: number } }): number | null {
@@ -262,19 +392,20 @@ export function createBot(token: string): Telegraf {
     }
 
     const arg = commandArg(ctx.message.text);
+    const parsed = parseStakesCommand(arg);
+    if (!parsed.ok) {
+      await ctx.reply(parsed.error);
+      return;
+    }
     let wallets: string[];
 
-    if (arg) {
-      if (!isValidSolanaAddress(arg)) {
-        await ctx.reply("That does not look like a valid Solana base58 pubkey.");
-        return;
-      }
-      wallets = [arg.trim()];
+    if (parsed.walletArg) {
+      wallets = [parsed.walletArg];
     } else {
       wallets = await listWallets(userId);
       if (wallets.length === 0) {
         await ctx.reply(
-          "No wallets yet. Add one with /addwallet <solana_address>, or pass an address: /stakes <solana_address>",
+          "No wallets yet. Add one with /addwallet <solana_address>, or pass an address: /stakes <solana_address>\n\nUse /stakes options: state:<...> validator:<text> sort:<...>",
         );
         return;
       }
@@ -291,7 +422,10 @@ export function createBot(token: string): Telegraf {
       for (const wallet of wallets) {
         summaries.push(await summarizeWalletStakes(wallet));
       }
-      await ctx.reply(formatStakesReport(summaries));
+      const report = parsed.options
+        ? formatStakesReportWithOptions(summaries, parsed.options)
+        : formatStakesReport(summaries);
+      await ctx.reply(report);
     } catch (err) {
       const message =
         err instanceof StakeRpcError
