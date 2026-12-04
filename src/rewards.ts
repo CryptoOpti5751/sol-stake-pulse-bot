@@ -92,8 +92,8 @@ function formatRewardSol(sol: number): string {
  * wide monospace table, and still clear on tablet/desktop.
  *
  * Example:
- *   Epoch 894 · 2026-03-04
- *   0.0082 SOL · $1.02 then / $1.08 now
+ *   Epoch 894  2026-03-04
+ *   0.0082 SOL  $1.02 then / $1.08 now
  */
 function formatCompactEpochBlocks(report: RewardsReport): string {
   const blocks = report.rows.map((row) => {
@@ -103,8 +103,8 @@ function formatCompactEpochBlocks(report: RewardsReport): string {
         : `${formatFiatAmount(row.fiatThen, report.currency)} then`;
     const now = `${formatFiatAmount(row.fiatNow, report.currency)} now`;
     return [
-      `Epoch ${row.epoch} · ${row.dateIso}`,
-      `${formatRewardSol(row.sol)} SOL · ${then} / ${now}`,
+      `Epoch ${row.epoch}  ${row.dateIso}`,
+      `${formatRewardSol(row.sol)} SOL  ${then} / ${now}`,
     ].join("\n");
   });
   return blocks.join("\n\n");
