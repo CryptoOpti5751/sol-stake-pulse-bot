@@ -1,6 +1,12 @@
 import { Telegraf } from "telegraf";
 import { formatSolUsdLine, getSolUsdPrice } from "./coingecko.js";
-import { addWallet, listWallets, removeWallet } from "./wallets.js";
+import {
+  formatStakesReport,
+  StakeRpcError,
+  summarizeWalletStakes,
+  type WalletStakeSummary,
+} from "./stakes.js";
+import { addWallet, isValidSolanaAddress, listWallets, removeWallet } from "./wallets.js";
 
 const HELP = [
   "Commands:",
@@ -9,8 +15,9 @@ const HELP = [
   "/addwallet <solana_address> — track a wallet for your Telegram user",
   "/removewallet <solana_address> — stop tracking a wallet",
   "/wallets — list wallets you are tracking",
+  "/stakes [solana_address] — stake accounts for your wallets (or one address)",
   "",
-  "Coming soon: stake account summary, epoch rewards, notifications.",
+  "Coming soon: epoch rewards, notifications.",
 ].join("\n");
 
 function commandArg(text: string | undefined): string {
@@ -123,6 +130,60 @@ export function createBot(token: string): Telegraf {
     await ctx.reply(
       [`Your wallets (${wallets.length}):`, ...wallets.map((w, i) => `${i + 1}. ${w}`)].join("\n"),
     );
+  });
+
+  bot.command("stakes", async (ctx) => {
+    const userId = requireUserId(ctx);
+    if (userId === null) {
+      await ctx.reply("Could not identify your Telegram user.");
+      return;
+    }
+
+    const arg = commandArg(ctx.message.text);
+    let wallets: string[];
+
+    if (arg) {
+      if (!isValidSolanaAddress(arg)) {
+        await ctx.reply("That does not look like a valid Solana base58 pubkey.");
+        return;
+      }
+      wallets = [arg.trim()];
+    } else {
+      wallets = await listWallets(userId);
+      if (wallets.length === 0) {
+        await ctx.reply(
+          "No wallets yet. Add one with /addwallet <solana_address>, or pass an address: /stakes <solana_address>",
+        );
+        return;
+      }
+    }
+
+    await ctx.reply(
+      wallets.length === 1
+        ? "Looking up stake accounts…"
+        : `Looking up stake accounts for ${wallets.length} wallets…`,
+    );
+
+    try {
+      const summaries: WalletStakeSummary[] = [];
+      for (const wallet of wallets) {
+        summaries.push(await summarizeWalletStakes(wallet));
+      }
+      await ctx.reply(formatStakesReport(summaries));
+    } catch (err) {
+      const message =
+        err instanceof StakeRpcError
+          ? err.message
+          : err instanceof Error
+            ? err.message
+            : String(err);
+      console.error("Stake discovery failed:", message);
+      await ctx.reply(
+        err instanceof StakeRpcError
+          ? message
+          : `Could not discover stake accounts right now: ${message}`,
+      );
+    }
   });
 
   bot.help(async (ctx) => {
