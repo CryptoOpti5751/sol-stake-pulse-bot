@@ -1,13 +1,29 @@
 import { Telegraf } from "telegraf";
 import { formatSolUsdLine, getSolUsdPrice } from "./coingecko.js";
+import { addWallet, listWallets, removeWallet } from "./wallets.js";
 
 const HELP = [
   "Commands:",
   "/start — welcome + current SOL/USD",
   "/price — current SOL/USD from CoinGecko Pro",
+  "/addwallet <solana_address> — track a wallet for your Telegram user",
+  "/removewallet <solana_address> — stop tracking a wallet",
+  "/wallets — list wallets you are tracking",
   "",
-  "Coming soon: add wallets, stake account summary, epoch rewards, notifications.",
+  "Coming soon: stake account summary, epoch rewards, notifications.",
 ].join("\n");
+
+function commandArg(text: string | undefined): string {
+  if (!text) {
+    return "";
+  }
+  const parts = text.trim().split(/\s+/);
+  return parts.slice(1).join(" ").trim();
+}
+
+function requireUserId(ctx: { from?: { id: number } }): number | null {
+  return ctx.from?.id ?? null;
+}
 
 async function solPriceBlock(): Promise<string> {
   try {
@@ -28,7 +44,7 @@ export function createBot(token: string): Telegraf {
     await ctx.reply(
       [
         "Welcome to SolStakePulseBot.",
-        "Track Solana native staking rewards for your wallets (scaffold — staking features next).",
+        "Track Solana native staking rewards for your wallets.",
         "",
         HELP,
         "",
@@ -39,6 +55,74 @@ export function createBot(token: string): Telegraf {
 
   bot.command("price", async (ctx) => {
     await ctx.reply(await solPriceBlock());
+  });
+
+  bot.command("addwallet", async (ctx) => {
+    const userId = requireUserId(ctx);
+    if (userId === null) {
+      await ctx.reply("Could not identify your Telegram user.");
+      return;
+    }
+
+    const address = commandArg(ctx.message.text);
+    if (!address) {
+      await ctx.reply("Usage: /addwallet <solana_address>");
+      return;
+    }
+
+    const result = await addWallet(userId, address);
+    if (result === "invalid") {
+      await ctx.reply("That does not look like a valid Solana base58 pubkey.");
+      return;
+    }
+    if (result === "exists") {
+      await ctx.reply(`Already tracking:\n${address.trim()}`);
+      return;
+    }
+    await ctx.reply(`Added wallet:\n${address.trim()}`);
+  });
+
+  bot.command("removewallet", async (ctx) => {
+    const userId = requireUserId(ctx);
+    if (userId === null) {
+      await ctx.reply("Could not identify your Telegram user.");
+      return;
+    }
+
+    const address = commandArg(ctx.message.text);
+    if (!address) {
+      await ctx.reply("Usage: /removewallet <solana_address>");
+      return;
+    }
+
+    const result = await removeWallet(userId, address);
+    if (result === "invalid") {
+      await ctx.reply("That does not look like a valid Solana base58 pubkey.");
+      return;
+    }
+    if (result === "missing") {
+      await ctx.reply(`You are not tracking:\n${address.trim()}`);
+      return;
+    }
+    await ctx.reply(`Removed wallet:\n${address.trim()}`);
+  });
+
+  bot.command("wallets", async (ctx) => {
+    const userId = requireUserId(ctx);
+    if (userId === null) {
+      await ctx.reply("Could not identify your Telegram user.");
+      return;
+    }
+
+    const wallets = await listWallets(userId);
+    if (wallets.length === 0) {
+      await ctx.reply("No wallets yet. Add one with /addwallet <solana_address>");
+      return;
+    }
+
+    await ctx.reply(
+      [`Your wallets (${wallets.length}):`, ...wallets.map((w, i) => `${i + 1}. ${w}`)].join("\n"),
+    );
   });
 
   bot.help(async (ctx) => {
