@@ -2,7 +2,7 @@
 
 Telegram bot that tracks **Solana native staking rewards** for one or more wallets. Built for the [Long Tail](https://superteam.fun/earn/hackathon/long-tail) hackathon (Consumer Apps track) by CoinGecko API × Superteam.
 
-> **Status:** `/start` and `/price` show live SOL/USD from CoinGecko Pro. Per-user wallet tracking (`/addwallet`, `/removewallet`, `/wallets`) is live. Stake discovery, rewards reports, and notifications land in later PRs.
+> **Status:** `/start` and `/price` show live SOL/USD from CoinGecko Pro. Per-user wallet tracking and `/stakes` stake-account discovery are live. Epoch rewards reports and notifications land in later PRs.
 
 ## Setup
 
@@ -27,7 +27,7 @@ cp env.example .env
 | --- | --- | --- |
 | `TELEGRAM_BOT_TOKEN` | yes | BotFather token |
 | `COINGECKO_API_KEY` | yes | CoinGecko Pro / Analyst key (`x-cg-pro-api-key`) |
-| `SOLANA_RPC_URL` | no | Solana JSON-RPC URL (default `https://api.mainnet-beta.solana.com`; used in a later PR) |
+| `SOLANA_RPC_URL` | no | Solana JSON-RPC URL for stake discovery (default `https://api.mainnet-beta.solana.com`) |
 | `WALLET_DATA_DIR` | no | Directory for `wallets.json` (default `./data`) |
 
 ## Run
@@ -52,9 +52,12 @@ Open the bot in Telegram and send `/start` or `/price`. You should see the curre
 | `/addwallet <solana_address>` | Validate base58 pubkey and store for this Telegram user |
 | `/removewallet <solana_address>` | Remove a tracked wallet for this Telegram user |
 | `/wallets` | List wallets tracked for this Telegram user |
+| `/stakes [solana_address]` | Discover stake accounts (all states) for tracked wallets, or one address |
 | `/help` | Short command list |
 
 Wallet state is stored in `data/wallets.json` (gitignored), keyed by Telegram user id.
+
+`/stakes` queries `SOLANA_RPC_URL` with `@solana/web3.js`, aggregates account counts and SOL balances per wallet by state (`active`, `activating`, `deactivating`, `inactive`), and returns a clear error if the RPC call fails.
 
 ## How Coingecko API is used
 
@@ -67,8 +70,8 @@ Wherever a price is shown, the bot attributes: **Data by CoinGecko API**. Guide:
 
 ## How Solana is used
 
-- **Now:** addresses are validated as base58 32-byte pubkeys before storage. `SOLANA_RPC_URL` remains reserved for upcoming stake work; this PR does not call Solana RPC yet.
-- **Next:** `@solana/web3.js` against that RPC to discover stake accounts (active / activating / deactivating / inactive), pull `getInflationReward` per epoch, and drive notifications for new rewards and activate/deactivate events.
+- **Now:** addresses are validated as base58 32-byte pubkeys before storage. `/stakes` uses `@solana/web3.js` against `SOLANA_RPC_URL` to discover stake accounts where the wallet is staker or withdrawer (active / activating / deactivating / inactive) and aggregates balances per wallet.
+- **Next:** `getInflationReward` per epoch and notifications for new rewards and activate/deactivate events.
 
 ## Screenshots
 
@@ -81,6 +84,7 @@ src/
   index.ts      # entrypoint, graceful shutdown
   bot.ts        # Telegraf handlers
   wallets.ts    # per-user wallet JSON store + pubkey validation
+  stakes.ts     # Solana stake account discovery + formatting
   coingecko.ts  # Pro SOL/USD helper
   config.ts     # env loading
 env.example
