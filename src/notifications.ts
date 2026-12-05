@@ -20,8 +20,17 @@ const LAMPORTS_PER_SOL = 1_000_000_000;
 const REWARD_ADDRESS_CHUNK = 64;
 /** Cap how many newly completed epochs we scan per poll (safety against backlog). */
 const MAX_REWARD_EPOCHS_PER_POLL = 5;
-/** Solana mainnet target slot time — used with epoch schedule for wall-clock ETA. */
-const MS_PER_SLOT = 400;
+/**
+ * Protocol target slot time — fallback only when recent performance samples are
+ * unavailable. Mainnet often runs closer to ~200–220ms/slot; using 400ms alone
+ * roughly doubles withdraw ETAs vs wallets/explorers.
+ */
+const FALLBACK_MS_PER_SLOT = 400;
+/** Clamp observed ms/slot so a bad RPC sample cannot invent absurd ETAs. */
+const MIN_MS_PER_SLOT = 100;
+const MAX_MS_PER_SLOT = 800;
+/** How many recent performance samples to average for live slot duration. */
+const PERF_SAMPLE_COUNT = 30;
 /** Fallback ~2.25-day epoch when slot schedule timing is unavailable. */
 const FALLBACK_EPOCH_MS = Math.round(2.25 * 24 * 60 * 60 * 1000);
 /** Solana uses u64::MAX for “not deactivating”; ignore those for cooldown math. */
@@ -86,6 +95,8 @@ export type EpochTiming = {
   slotsInEpoch: number;
   /** Prefer RPC epoch schedule; fall back to current epoch length. */
   slotsPerEpoch: number | null;
+  /** Observed or fallback milliseconds per slot. */
+  msPerSlot: number;
 };
 
 let writeQueue: Promise<void> = Promise.resolve();
@@ -358,6 +369,51 @@ function isUsableDeactivationEpoch(value: number | null | undefined): value is n
   );
 }
 
+/**
+ * Average ms/slot from `getRecentPerformanceSamples` rows.
+ * Returns null when samples are empty/unusable so callers can fall back.
+ */
+export function averageMsPerSlotFromSamples(
+  samples: ReadonlyArray<{ numSlots: number; samplePeriodSecs: number }>,
+): number | null {
+  let weightedMs = 0;
+  let totalSlots = 0;
+  for (const sample of samples) {
+    if (
+      !sample ||
+      typeof sample.numSlots !== "number" ||
+      typeof sample.samplePeriodSecs !== "number" ||
+      !Number.isFinite(sample.numSlots) ||
+      !Number.isFinite(sample.samplePeriodSecs) ||
+      sample.numSlots <= 0 ||
+      sample.samplePeriodSecs <= 0
+    ) {
+      continue;
+    }
+    weightedMs += sample.samplePeriodSecs * 1000;
+    totalSlots += sample.numSlots;
+  }
+  if (totalSlots <= 0) {
+    return null;
+  }
+  const avg = weightedMs / totalSlots;
+  if (!Number.isFinite(avg) || avg <= 0) {
+    return null;
+  }
+  return Math.min(MAX_MS_PER_SLOT, Math.max(MIN_MS_PER_SLOT, avg));
+}
+
+export function resolveMsPerSlot(observedMsPerSlot: number | null | undefined): number {
+  if (
+    typeof observedMsPerSlot === "number" &&
+    Number.isFinite(observedMsPerSlot) &&
+    observedMsPerSlot > 0
+  ) {
+    return Math.min(MAX_MS_PER_SLOT, Math.max(MIN_MS_PER_SLOT, observedMsPerSlot));
+  }
+  return FALLBACK_MS_PER_SLOT;
+}
+
 /** Format a coarse wall-clock duration for Telegram alerts. */
 export function formatApproxDuration(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) {
@@ -380,7 +436,8 @@ export function formatApproxDuration(ms: number): string {
 
 /**
  * Estimate milliseconds until the start of the first epoch after deactivationEpoch.
- * Uses remaining slots in the current epoch + full epochs from the schedule when available.
+ * Prefer remaining slots in the current epoch + full following epochs, priced with
+ * observed ms/slot (performance samples) rather than the 400ms protocol target alone.
  */
 export function estimateMsUntilWithdrawable(
   deactivationEpoch: number,
@@ -401,11 +458,13 @@ export function estimateMsUntilWithdrawable(
     timing.slotsPerEpoch && timing.slotsPerEpoch > 0
       ? timing.slotsPerEpoch
       : slotsInEpoch;
+  const msPerSlot = resolveMsPerSlot(timing.msPerSlot);
 
   if (slotsInEpoch && slotsPerEpoch) {
+    // Remaining slots until epoch boundary, then full epochs after that.
     const remainingInCurrent = Math.max(0, slotsInEpoch - Math.max(0, timing.slotIndex));
     const slotsLeft = remainingInCurrent + Math.max(0, epochsLeft - 1) * slotsPerEpoch;
-    return slotsLeft * MS_PER_SLOT;
+    return slotsLeft * msPerSlot;
   }
 
   // No slot schedule — fall back to ~2–2.5 day epochs.
@@ -765,11 +824,25 @@ export async function pollUserNotifications(
       console.warn(`Epoch schedule unavailable; using fallback epoch timing: ${detail}`);
     }
 
+    let observedMsPerSlot: number | null = null;
+    try {
+      const samples = await withRpc("reading recent performance samples", () =>
+        conn.getRecentPerformanceSamples(PERF_SAMPLE_COUNT),
+      );
+      observedMsPerSlot = averageMsPerSlotFromSamples(samples);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      console.warn(
+        `Performance samples unavailable; using ${FALLBACK_MS_PER_SLOT}ms/slot fallback: ${detail}`,
+      );
+    }
+
     const timing: EpochTiming = {
       currentEpoch,
       slotIndex: epochInfo.slotIndex,
       slotsInEpoch: epochInfo.slotsInEpoch,
       slotsPerEpoch,
+      msPerSlot: resolveMsPerSlot(observedMsPerSlot),
     };
 
     const accountsByWallet = new Map<string, StakeAccountSummary[]>();
