@@ -43,6 +43,8 @@ export type NotifyStakeSnapshot = {
   lamports: number;
   /** Vote account at last poll — kept so closed/withdrawn stakes can still name the validator. */
   voter: string | null;
+  /** Deactivation epoch when known — used for withdrawable ETA timers. */
+  deactivationEpoch: number | null;
 };
 
 export type UserNotifyState = {
@@ -99,6 +101,15 @@ export type NotifyEvent =
       validatorName: string | null;
       /** Human-readable withdraw / cooldown line for the alert body. */
       withdrawLine: string;
+    }
+  | {
+      kind: "withdrawable";
+      wallet: string;
+      stakePubkey: string;
+      fromState: StakeActivationState | null;
+      sol: number;
+      voter: string | null;
+      validatorName: string | null;
     };
 
 /** Slot/epoch timing used to estimate wall-clock wait until withdrawable. */
@@ -115,6 +126,12 @@ export type EpochTiming = {
 let writeQueue: Promise<void> = Promise.resolve();
 let pollTimer: ReturnType<typeof setInterval> | null = null;
 let pollInFlight: Promise<void> | null = null;
+/** Per-user/stake timers that fire near the withdrawable epoch boundary. */
+const withdrawReadyTimers = new Map<string, ReturnType<typeof setTimeout>>();
+/** Small delay after the estimated epoch boundary so RPC has caught up. */
+const WITHDRAW_READY_BUFFER_MS = 20_000;
+/** Minimum delay before a withdrawable timer fires (avoid zero-delay loops). */
+const WITHDRAW_READY_MIN_DELAY_MS = 5_000;
 
 function userKey(telegramUserId: number): string {
   return String(telegramUserId);
@@ -169,6 +186,13 @@ function parseUserState(value: unknown): UserNotifyState | null {
         wallet: s.wallet,
         lamports: s.lamports,
         voter: typeof s.voter === "string" && s.voter.trim() !== "" ? s.voter.trim() : null,
+        deactivationEpoch:
+          typeof s.deactivationEpoch === "number" &&
+          Number.isFinite(s.deactivationEpoch) &&
+          s.deactivationEpoch >= 0 &&
+          s.deactivationEpoch <= MAX_SAFE_DEACTIVATION_EPOCH
+            ? Math.floor(s.deactivationEpoch)
+            : null,
       };
     }
   }
@@ -346,6 +370,7 @@ function snapshotFromAccounts(
         wallet,
         lamports: account.lamports,
         voter: account.voter ?? null,
+        deactivationEpoch: account.deactivationEpoch ?? null,
       };
     }
   }
@@ -645,8 +670,14 @@ export async function enrichStakeValidatorNames(events: NotifyEvent[]): Promise<
   const named = events.filter(
     (
       event,
-    ): event is Extract<NotifyEvent, { kind: "activated" | "deactivated" }> =>
-      (event.kind === "activated" || event.kind === "deactivated") && Boolean(event.voter),
+    ): event is Extract<
+      NotifyEvent,
+      { kind: "activated" | "deactivated" | "withdrawable" }
+    > =>
+      (event.kind === "activated" ||
+        event.kind === "deactivated" ||
+        event.kind === "withdrawable") &&
+      Boolean(event.voter),
   );
   if (named.length === 0) {
     return;
@@ -669,10 +700,11 @@ export async function enrichActivatedValidatorNames(events: NotifyEvent[]): Prom
 }
 
 /**
- * On first prime / re-enable, steady `active`/`inactive` stakes must stay silent
- * (otherwise every wallet spam-alerts). In-flight `activating` / `deactivating`
- * stakes still deserve a one-shot catch-up so restarts do not swallow unstake
- * or activation waits that already started.
+ * On first prime / re-enable, steady `active` stakes and old `inactive` stakes
+ * stay silent (otherwise every wallet spam-alerts). In-flight `activating` /
+ * `deactivating` stakes still get a catch-up, and stakes that just finished
+ * cooldown this epoch (`inactive` with deactivationEpoch === current-1) get a
+ * ready-to-withdraw catch-up.
  */
 export function detectInFlightPrimeEvents(
   currentAccounts: Map<string, StakeAccountSummary[]>,
@@ -709,6 +741,21 @@ export function detectInFlightPrimeEvents(
         validatorName: null,
         withdrawLine: deactivatedWithdrawLine(snap.state, account, timing),
       });
+    } else if (
+      snap.state === "inactive" &&
+      timing &&
+      isUsableDeactivationEpoch(account?.deactivationEpoch ?? snap.deactivationEpoch) &&
+      (account?.deactivationEpoch ?? snap.deactivationEpoch) === timing.currentEpoch - 1
+    ) {
+      events.push({
+        kind: "withdrawable",
+        wallet: snap.wallet,
+        stakePubkey: pubkey,
+        fromState: "deactivating",
+        sol,
+        voter: account?.voter ?? snap.voter ?? null,
+        validatorName: null,
+      });
     }
   }
 
@@ -743,8 +790,7 @@ export function detectStakeEvents(
           validatorName: null,
           activationLine: activatedWaitLine(snap.state, account, timing),
         });
-      } else if (snap.state === "deactivating" || snap.state === "inactive") {
-        // Rare for a brand-new discovery, but treat closed/closing as deactivated.
+      } else if (snap.state === "deactivating") {
         events.push({
           kind: "deactivated",
           wallet: snap.wallet,
@@ -755,6 +801,17 @@ export function detectStakeEvents(
           voter: account?.voter ?? snap.voter ?? null,
           validatorName: null,
           withdrawLine: deactivatedWithdrawLine(snap.state, account, timing),
+        });
+      } else if (snap.state === "inactive") {
+        // Newly seen inactive account — treat as ready to withdraw.
+        events.push({
+          kind: "withdrawable",
+          wallet: snap.wallet,
+          stakePubkey: pubkey,
+          fromState: null,
+          sol,
+          voter: account?.voter ?? snap.voter ?? null,
+          validatorName: null,
         });
       }
       continue;
@@ -769,10 +826,12 @@ export function detectStakeEvents(
       (prev.state === "inactive" && (snap.state === "activating" || snap.state === "active")) ||
       (prev.state === "deactivating" && (snap.state === "activating" || snap.state === "active"));
 
-    const deactivatedTransition =
-      ((prev.state === "active" || prev.state === "activating") &&
-        (snap.state === "deactivating" || snap.state === "inactive")) ||
-      (prev.state === "deactivating" && snap.state === "inactive");
+    const unstakeStartedTransition =
+      (prev.state === "active" || prev.state === "activating") && snap.state === "deactivating";
+
+    const becameWithdrawableTransition =
+      ((prev.state === "active" || prev.state === "activating" || prev.state === "deactivating") &&
+        snap.state === "inactive");
 
     if (activatedTransition) {
       events.push({
@@ -786,7 +845,7 @@ export function detectStakeEvents(
         validatorName: null,
         activationLine: activatedWaitLine(snap.state, account, timing),
       });
-    } else if (deactivatedTransition) {
+    } else if (unstakeStartedTransition) {
       events.push({
         kind: "deactivated",
         wallet: snap.wallet,
@@ -797,6 +856,16 @@ export function detectStakeEvents(
         voter: account?.voter ?? prev.voter ?? snap.voter ?? null,
         validatorName: null,
         withdrawLine: deactivatedWithdrawLine(snap.state, account, timing),
+      });
+    } else if (becameWithdrawableTransition) {
+      events.push({
+        kind: "withdrawable",
+        wallet: snap.wallet,
+        stakePubkey: pubkey,
+        fromState: prev.state,
+        sol,
+        voter: account?.voter ?? prev.voter ?? snap.voter ?? null,
+        validatorName: null,
       });
     }
   }
@@ -896,6 +965,7 @@ export function formatNotifyEvents(events: NotifyEvent[]): string[] {
   const rewards = events.filter((e): e is Extract<NotifyEvent, { kind: "reward" }> => e.kind === "reward");
   const activated = events.filter((e) => e.kind === "activated");
   const deactivated = events.filter((e) => e.kind === "deactivated");
+  const withdrawable = events.filter((e) => e.kind === "withdrawable");
 
   const messages: string[] = [];
 
@@ -969,6 +1039,24 @@ export function formatNotifyEvents(events: NotifyEvent[]): string[] {
     );
   }
 
+  for (const event of withdrawable) {
+    if (event.kind !== "withdrawable") {
+      continue;
+    }
+    const transition =
+      event.fromState === null ? "inactive (withdrawable)" : `${event.fromState} → inactive`;
+    messages.push(
+      [
+        "SOL ready to withdraw",
+        `Wallet ${shortAddress(event.wallet)}`,
+        `Stake ${shortAddress(event.stakePubkey)} · ${formatSolAmount(event.sol)} SOL`,
+        formatValidatorLine(event.voter, event.validatorName),
+        `State: ${transition}`,
+        "Cooldown finished — you can withdraw this stake now.",
+      ].join("\n"),
+    );
+  }
+
   return messages;
 }
 
@@ -991,16 +1079,181 @@ export function formatNotifyStatus(state: UserNotifyState, walletCount: number):
   return lines.join("\n");
 }
 
+function withdrawReadyTimerKey(telegramUserId: number, stakePubkey: string): string {
+  return `${telegramUserId}:${stakePubkey}`;
+}
+
+function clearWithdrawReadyTimer(telegramUserId: number, stakePubkey: string): void {
+  const key = withdrawReadyTimerKey(telegramUserId, stakePubkey);
+  const existing = withdrawReadyTimers.get(key);
+  if (existing) {
+    clearTimeout(existing);
+    withdrawReadyTimers.delete(key);
+  }
+}
+
+function clearAllWithdrawReadyTimers(): void {
+  for (const timer of withdrawReadyTimers.values()) {
+    clearTimeout(timer);
+  }
+  withdrawReadyTimers.clear();
+}
+
+/**
+ * Arm one-shot timers so "SOL ready to withdraw" fires near the epoch boundary
+ * instead of waiting for the next 5-minute poll (when users often withdraw first).
+ */
+export function armWithdrawReadyTimers(
+  bot: Telegraf,
+  telegramUserId: number,
+  state: UserNotifyState,
+  timing: EpochTiming | null,
+): void {
+  if (!state.enabled || !timing) {
+    return;
+  }
+
+  const liveKeys = new Set<string>();
+  for (const [pubkey, snap] of Object.entries(state.stakes)) {
+    if (snap.state !== "deactivating" || !isUsableDeactivationEpoch(snap.deactivationEpoch)) {
+      clearWithdrawReadyTimer(telegramUserId, pubkey);
+      continue;
+    }
+
+    liveKeys.add(pubkey);
+    const etaMs = estimateMsUntilWithdrawable(snap.deactivationEpoch, timing);
+    if (etaMs === null) {
+      continue;
+    }
+
+    const delay = Math.max(WITHDRAW_READY_MIN_DELAY_MS, etaMs + WITHDRAW_READY_BUFFER_MS);
+    const key = withdrawReadyTimerKey(telegramUserId, pubkey);
+    const existing = withdrawReadyTimers.get(key);
+    if (existing) {
+      clearTimeout(existing);
+    }
+
+    const timer = setTimeout(() => {
+      withdrawReadyTimers.delete(key);
+      void checkAndNotifyWithdrawable(bot, telegramUserId, pubkey).catch((err) => {
+        const detail = err instanceof Error ? err.message : String(err);
+        console.error(
+          `Withdraw-ready check failed for user ${telegramUserId} stake ${shortAddress(pubkey)}:`,
+          detail,
+        );
+      });
+    }, delay);
+    if (typeof timer.unref === "function") {
+      timer.unref();
+    }
+    withdrawReadyTimers.set(key, timer);
+  }
+
+  for (const key of [...withdrawReadyTimers.keys()]) {
+    if (!key.startsWith(`${telegramUserId}:`)) {
+      continue;
+    }
+    const pubkey = key.slice(String(telegramUserId).length + 1);
+    if (!liveKeys.has(pubkey)) {
+      clearWithdrawReadyTimer(telegramUserId, pubkey);
+    }
+  }
+}
+
+async function checkAndNotifyWithdrawable(
+  bot: Telegraf,
+  telegramUserId: number,
+  stakePubkey: string,
+): Promise<void> {
+  const prior = await getNotifyState(telegramUserId);
+  if (!prior.enabled) {
+    return;
+  }
+  const remembered = prior.stakes[stakePubkey];
+  if (!remembered || remembered.state === "inactive") {
+    // Already marked inactive (poll already notified) or unknown.
+    return;
+  }
+
+  const accounts = await discoverStakeAccounts(remembered.wallet);
+  const account = accounts.find((entry) => entry.pubkey === stakePubkey) ?? null;
+
+  if (account && account.state !== "inactive") {
+    // Still cooling down — re-arm on next poll.
+    return;
+  }
+
+  if (!account) {
+    // Already withdrawn/closed before this timer — send the closed path once.
+    const closed: NotifyEvent = {
+      kind: "deactivated",
+      wallet: remembered.wallet,
+      stakePubkey,
+      fromState: remembered.state,
+      toState: null,
+      sol: lamportsToSol(remembered.lamports),
+      voter: remembered.voter ?? null,
+      validatorName: null,
+      withdrawLine: "Already closed / withdrawn — no cooldown remaining.",
+    };
+    await enrichStakeValidatorNames([closed]);
+    await deliverEvents(bot, telegramUserId, [closed]);
+    await updateUserState(telegramUserId, (current) => {
+      const stakes = { ...current.stakes };
+      delete stakes[stakePubkey];
+      return { ...current, stakes };
+    });
+    console.log(
+      `Sent closed-stake alert to user ${telegramUserId} for stake ${shortAddress(stakePubkey)} (gone at withdraw-ready check).`,
+    );
+    return;
+  }
+
+  const event: NotifyEvent = {
+    kind: "withdrawable",
+    wallet: remembered.wallet,
+    stakePubkey,
+    fromState: remembered.state,
+    sol: account.sol,
+    voter: account.voter ?? remembered.voter ?? null,
+    validatorName: null,
+  };
+  await enrichStakeValidatorNames([event]);
+  await deliverEvents(bot, telegramUserId, [event]);
+
+  // Persist inactive snapshot so the next poll does not re-send.
+  await updateUserState(telegramUserId, (current) => {
+    const stakes = { ...current.stakes };
+    stakes[stakePubkey] = {
+      state: "inactive",
+      wallet: remembered.wallet,
+      lamports: account.lamports,
+      voter: account.voter ?? remembered.voter ?? null,
+      deactivationEpoch: account.deactivationEpoch ?? remembered.deactivationEpoch ?? null,
+    };
+    return { ...current, stakes };
+  });
+
+  console.log(
+    `Sent withdraw-ready alert to user ${telegramUserId} for stake ${shortAddress(stakePubkey)}.`,
+  );
+}
+
 /**
  * Poll one user: discover stakes, detect reward/activation changes, persist last-seen.
  * When not yet primed, baselines silently (no Telegram messages).
  */
 export async function pollUserNotifications(
   telegramUserId: number,
-): Promise<{ events: NotifyEvent[]; primedNow: boolean; state: UserNotifyState }> {
+): Promise<{
+  events: NotifyEvent[];
+  primedNow: boolean;
+  state: UserNotifyState;
+  timing: EpochTiming | null;
+}> {
   const prior = await getNotifyState(telegramUserId);
   if (!prior.enabled) {
-    return { events: [], primedNow: false, state: prior };
+    return { events: [], primedNow: false, state: prior, timing: null };
   }
 
   const wallets = await listWallets(telegramUserId);
@@ -1011,7 +1264,7 @@ export async function pollUserNotifications(
       lastError: null,
       stakes: {},
     }));
-    return { events: [], primedNow: false, state };
+    return { events: [], primedNow: false, state, timing: null };
   }
 
   try {
@@ -1069,7 +1322,7 @@ export async function pollUserNotifications(
         lastRewardEpoch: lastCompleted,
         stakes,
       }));
-      return { events: primeEvents, primedNow: true, state };
+      return { events: primeEvents, primedNow: true, state, timing };
     }
 
     const currency = await getUserCurrency(telegramUserId);
@@ -1095,7 +1348,7 @@ export async function pollUserNotifications(
       stakes,
     }));
 
-    return { events, primedNow: false, state };
+    return { events, primedNow: false, state, timing };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     const state = await updateUserState(telegramUserId, (current) => ({
@@ -1142,6 +1395,7 @@ export async function runNotificationPoll(bot: Telegraf): Promise<void> {
     }
     try {
       const result = await pollUserNotifications(userId);
+      armWithdrawReadyTimers(bot, userId, result.state, result.timing);
       if (result.primedNow) {
         if (result.events.length > 0) {
           await deliverEvents(bot, userId, result.events);
@@ -1201,4 +1455,5 @@ export function stopNotificationPoller(): void {
     clearInterval(pollTimer);
     pollTimer = null;
   }
+  clearAllWithdrawReadyTimers();
 }
