@@ -650,6 +650,51 @@ export async function enrichActivatedValidatorNames(events: NotifyEvent[]): Prom
   }
 }
 
+/**
+ * On first prime / re-enable, steady `active`/`inactive` stakes must stay silent
+ * (otherwise every wallet spam-alerts). In-flight `activating` / `deactivating`
+ * stakes still deserve a one-shot catch-up so restarts do not swallow unstake
+ * or activation waits that already started.
+ */
+export function detectInFlightPrimeEvents(
+  currentAccounts: Map<string, StakeAccountSummary[]>,
+  timing: EpochTiming | null = null,
+): NotifyEvent[] {
+  const current = snapshotFromAccounts(currentAccounts);
+  const accountsByPubkey = indexAccountsByPubkey(currentAccounts);
+  const events: NotifyEvent[] = [];
+
+  for (const [pubkey, snap] of Object.entries(current)) {
+    const account = accountsByPubkey.get(pubkey);
+    const sol = lamportsToSol(snap.lamports);
+    if (snap.state === "activating") {
+      events.push({
+        kind: "activated",
+        wallet: snap.wallet,
+        stakePubkey: pubkey,
+        fromState: null,
+        toState: snap.state,
+        sol,
+        voter: account?.voter ?? null,
+        validatorName: null,
+        activationLine: activatedWaitLine(snap.state, account, timing),
+      });
+    } else if (snap.state === "deactivating") {
+      events.push({
+        kind: "deactivated",
+        wallet: snap.wallet,
+        stakePubkey: pubkey,
+        fromState: "active",
+        toState: snap.state,
+        sol,
+        withdrawLine: deactivatedWithdrawLine(snap.state, account, timing),
+      });
+    }
+  }
+
+  return events;
+}
+
 /** Compare previous last-seen stake snapshots to the latest discovery results. */
 export function detectStakeEvents(
   previous: Record<string, NotifyStakeSnapshot>,
@@ -987,6 +1032,8 @@ export async function pollUserNotifications(
 
     if (!prior.primed) {
       const stakes = snapshotFromAccounts(accountsByWallet);
+      const primeEvents = detectInFlightPrimeEvents(accountsByWallet, timing);
+      await enrichActivatedValidatorNames(primeEvents);
       const state = await updateUserState(telegramUserId, (current) => ({
         ...current,
         primed: true,
@@ -995,7 +1042,7 @@ export async function pollUserNotifications(
         lastRewardEpoch: lastCompleted,
         stakes,
       }));
-      return { events: [], primedNow: true, state };
+      return { events: primeEvents, primedNow: true, state };
     }
 
     const currency = await getUserCurrency(telegramUserId);
@@ -1069,7 +1116,14 @@ export async function runNotificationPoll(bot: Telegraf): Promise<void> {
     try {
       const result = await pollUserNotifications(userId);
       if (result.primedNow) {
-        console.log(`Notifications primed for user ${userId} (silent baseline).`);
+        if (result.events.length > 0) {
+          await deliverEvents(bot, userId, result.events);
+          console.log(
+            `Notifications primed for user ${userId} with ${result.events.length} in-flight catch-up event(s).`,
+          );
+        } else {
+          console.log(`Notifications primed for user ${userId} (silent baseline).`);
+        }
         continue;
       }
       if (result.events.length > 0) {
