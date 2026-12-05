@@ -81,7 +81,8 @@ function emptyBalances(): Record<StakeActivationState, number> {
 
 /**
  * Classify a delegated stake relative to the current epoch.
- * Matches Solana stake activation rules used by explorers.
+ * Matches Solana stake program semantics (see Delegation::stake_and_activating):
+ * same-epoch activate+deactivate is inactive (never effective), not activating.
  */
 export function classifyStakeState(
   type: string,
@@ -93,14 +94,20 @@ export function classifyStakeState(
     return "inactive";
   }
 
+  // Activated and deactivated in the same epoch ⇒ never effective.
+  if (activationEpoch === deactivationEpoch) {
+    return "inactive";
+  }
+
   if (deactivationEpoch < currentEpoch) {
     return "inactive";
   }
-  if (activationEpoch === currentEpoch) {
-    return "activating";
-  }
+  // Check deactivation before activation so current-epoch undelegation wins.
   if (deactivationEpoch === currentEpoch) {
     return "deactivating";
+  }
+  if (activationEpoch === currentEpoch) {
+    return "activating";
   }
   if (activationEpoch < currentEpoch) {
     return "active";

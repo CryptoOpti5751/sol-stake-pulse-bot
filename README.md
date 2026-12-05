@@ -98,7 +98,7 @@ Wherever a price is shown, the bot attributes: **Data by CoinGecko API**. Guide:
 ## How Solana is used
 
 - Addresses are validated as base58 32-byte pubkeys before storage.
-- `/stakes` uses `@solana/web3.js` against `SOLANA_RPC_URL` to discover stake accounts where the wallet is staker or withdrawer (active / activating / deactivating / inactive) and aggregates balances per wallet.
+- `/stakes` uses `@solana/web3.js` against `SOLANA_RPC_URL` to discover stake accounts where the wallet is staker or withdrawer (active / activating / deactivating / inactive) and aggregates balances per wallet. Same-epoch activate+deactivate is classified as `inactive` (Solana stake semantics), not `activating`.
 - `/rewards` uses free Vortex `/stake/authority/rewards` (jsonl, lamports) for lifetime withdrawer/staker reward history, plus Vortex `/epoch` for epoch dates; CoinGecko Pro prices the displayed rows.
 - Background notifications still re-use stake discovery + RPC `getInflationReward` for newly completed epochs, comparing last-seen stake activation state to detect activate / deactivate / unstake. Activate wait ETAs use `activationEpoch` with the same slot-timing path; validator names on activate and deactivate alerts come from free Vortex `/validators` (cached; vote pubkey is remembered in notify snapshots so closed/withdrawn stakes can still be labeled). Deactivate wait ETAs use `deactivationEpoch` with `getEpochInfo` / `getEpochSchedule` (falling back to ~2–2.5 day epochs if schedule timing is missing).
 
