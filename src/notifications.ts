@@ -12,6 +12,7 @@ import {
   type StakeAccountSummary,
   type StakeActivationState,
 } from "./stakes.js";
+import { formatValidatorLine, lookupValidatorNames } from "./validators.js";
 import { listUsersWithWallets, listWallets } from "./wallets.js";
 
 const DATA_DIR = process.env.WALLET_DATA_DIR?.trim() || path.join(process.cwd(), "data");
@@ -76,6 +77,12 @@ export type NotifyEvent =
       fromState: StakeActivationState | null;
       toState: StakeActivationState | null;
       sol: number;
+      /** Vote account pubkey when known. */
+      voter: string | null;
+      /** Vortex display name when resolved. */
+      validatorName: string | null;
+      /** Human-readable activation wait line for the alert body. */
+      activationLine: string;
     }
   | {
       kind: "deactivated";
@@ -350,6 +357,17 @@ function indexAccountsByPubkey(
 }
 
 /**
+ * Epochs until `currentEpoch` is strictly after `targetEpoch`
+ * (activation or deactivation settles at that boundary).
+ */
+export function epochsUntilAfterTarget(
+  targetEpoch: number,
+  currentEpoch: number,
+): number {
+  return Math.max(0, Math.floor(targetEpoch) - Math.floor(currentEpoch) + 1);
+}
+
+/**
  * Epochs until the stake is inactive/withdrawable.
  * Withdrawable once currentEpoch > deactivationEpoch.
  */
@@ -357,7 +375,15 @@ export function epochsUntilWithdrawable(
   deactivationEpoch: number,
   currentEpoch: number,
 ): number {
-  return Math.max(0, Math.floor(deactivationEpoch) - Math.floor(currentEpoch) + 1);
+  return epochsUntilAfterTarget(deactivationEpoch, currentEpoch);
+}
+
+/**
+ * Epochs until the stake is fully active.
+ * Active once currentEpoch > activationEpoch.
+ */
+export function epochsUntilActive(activationEpoch: number, currentEpoch: number): number {
+  return epochsUntilAfterTarget(activationEpoch, currentEpoch);
 }
 
 function isUsableDeactivationEpoch(value: number | null | undefined): value is number {
@@ -414,7 +440,7 @@ export function resolveMsPerSlot(observedMsPerSlot: number | null | undefined): 
   return FALLBACK_MS_PER_SLOT;
 }
 
-/** Format a coarse wall-clock duration for Telegram alerts. */
+/** Format a coarse wall-clock duration for Telegram alerts (hours + minutes when useful). */
 export function formatApproxDuration(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) {
     return "~now";
@@ -423,10 +449,18 @@ export function formatApproxDuration(ms: number): string {
   if (totalMinutes < 60) {
     return `~${totalMinutes} minute${totalMinutes === 1 ? "" : "s"}`;
   }
-  const totalHours = Math.round(ms / (60 * 60 * 1000));
-  if (totalHours < 48) {
-    return `~${totalHours} hour${totalHours === 1 ? "" : "s"}`;
+
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (hours < 48) {
+    const hourLabel = `${hours} hour${hours === 1 ? "" : "s"}`;
+    if (minutes === 0) {
+      return `~${hourLabel}`;
+    }
+    const minuteLabel = `${minutes} minute${minutes === 1 ? "" : "s"}`;
+    return `~${hourLabel} ${minuteLabel}`;
   }
+
   const days = Math.round((ms / (24 * 60 * 60 * 1000)) * 10) / 10;
   if (Number.isInteger(days)) {
     return `~${days} day${days === 1 ? "" : "s"}`;
@@ -435,15 +469,15 @@ export function formatApproxDuration(ms: number): string {
 }
 
 /**
- * Estimate milliseconds until the start of the first epoch after deactivationEpoch.
+ * Estimate milliseconds until the start of the first epoch after `targetEpoch`.
  * Prefer remaining slots in the current epoch + full following epochs, priced with
  * observed ms/slot (performance samples) rather than the 400ms protocol target alone.
  */
-export function estimateMsUntilWithdrawable(
-  deactivationEpoch: number,
+export function estimateMsUntilAfterTarget(
+  targetEpoch: number,
   timing: EpochTiming,
 ): number | null {
-  const epochsLeft = epochsUntilWithdrawable(deactivationEpoch, timing.currentEpoch);
+  const epochsLeft = epochsUntilAfterTarget(targetEpoch, timing.currentEpoch);
   if (epochsLeft <= 0) {
     return 0;
   }
@@ -469,6 +503,24 @@ export function estimateMsUntilWithdrawable(
 
   // No slot schedule — fall back to ~2–2.5 day epochs.
   return epochsLeft * FALLBACK_EPOCH_MS;
+}
+
+/** Estimate milliseconds until stake is fully active (same boundary math as withdraw). */
+export function estimateMsUntilActive(
+  activationEpoch: number,
+  timing: EpochTiming,
+): number | null {
+  return estimateMsUntilAfterTarget(activationEpoch, timing);
+}
+
+/**
+ * Estimate milliseconds until the start of the first epoch after deactivationEpoch.
+ */
+export function estimateMsUntilWithdrawable(
+  deactivationEpoch: number,
+  timing: EpochTiming,
+): number | null {
+  return estimateMsUntilAfterTarget(deactivationEpoch, timing);
 }
 
 /**
@@ -511,6 +563,48 @@ export function formatWithdrawCooldownLine(input: {
   return `${epochLabel} until inactive/withdrawable (${formatApproxDuration(etaMs)}).`;
 }
 
+function isUsableActivationEpoch(value: number | null | undefined): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isFinite(value) &&
+    value >= 0 &&
+    value <= MAX_SAFE_DEACTIVATION_EPOCH
+  );
+}
+
+/**
+ * Build the activation wait line for an activate alert.
+ * Already active → ready now. Activating → epochs + hours/minutes ETA.
+ */
+export function formatActivationWaitLine(input: {
+  toState: StakeActivationState | null;
+  activationEpoch: number | null;
+  timing: EpochTiming | null;
+}): string {
+  if (input.toState === "active") {
+    return "Already active.";
+  }
+  if (input.toState !== "activating") {
+    return "Activation timing unavailable.";
+  }
+  if (!input.timing || !isUsableActivationEpoch(input.activationEpoch)) {
+    return "Activating until next epoch boundary (timing unavailable).";
+  }
+
+  const epochsLeft = epochsUntilActive(input.activationEpoch, input.timing.currentEpoch);
+  if (epochsLeft <= 0) {
+    return "Already active.";
+  }
+
+  const etaMs = estimateMsUntilActive(input.activationEpoch, input.timing);
+  const epochLabel =
+    epochsLeft === 1 ? "≈1 epoch left" : `≈${epochsLeft} epochs left`;
+  if (etaMs === null) {
+    return `${epochLabel} until active.`;
+  }
+  return `${epochLabel} until active (${formatApproxDuration(etaMs)}).`;
+}
+
 function deactivatedWithdrawLine(
   toState: StakeActivationState | null,
   account: StakeAccountSummary | undefined,
@@ -521,6 +615,39 @@ function deactivatedWithdrawLine(
     deactivationEpoch: account?.deactivationEpoch ?? null,
     timing,
   });
+}
+
+function activatedWaitLine(
+  toState: StakeActivationState | null,
+  account: StakeAccountSummary | undefined,
+  timing: EpochTiming | null,
+): string {
+  return formatActivationWaitLine({
+    toState,
+    activationEpoch: account?.activationEpoch ?? null,
+    timing,
+  });
+}
+
+/** Fill Vortex validator display names onto activated events (best-effort). */
+export async function enrichActivatedValidatorNames(events: NotifyEvent[]): Promise<void> {
+  const activated = events.filter(
+    (event): event is Extract<NotifyEvent, { kind: "activated" }> =>
+      event.kind === "activated" && Boolean(event.voter),
+  );
+  if (activated.length === 0) {
+    return;
+  }
+
+  const names = await lookupValidatorNames(
+    activated.map((event) => event.voter!).filter(Boolean),
+  );
+  for (const event of activated) {
+    if (!event.voter) {
+      continue;
+    }
+    event.validatorName = names.get(event.voter) ?? null;
+  }
 }
 
 /** Compare previous last-seen stake snapshots to the latest discovery results. */
@@ -547,6 +674,9 @@ export function detectStakeEvents(
           fromState: null,
           toState: snap.state,
           sol,
+          voter: account?.voter ?? null,
+          validatorName: null,
+          activationLine: activatedWaitLine(snap.state, account, timing),
         });
       } else if (snap.state === "deactivating" || snap.state === "inactive") {
         // Rare for a brand-new discovery, but treat closed/closing as deactivated.
@@ -585,6 +715,9 @@ export function detectStakeEvents(
         fromState: prev.state,
         toState: snap.state,
         sol,
+        voter: account?.voter ?? null,
+        validatorName: null,
+        activationLine: activatedWaitLine(snap.state, account, timing),
       });
     } else if (deactivatedTransition) {
       events.push({
@@ -738,7 +871,9 @@ export function formatNotifyEvents(events: NotifyEvent[]): string[] {
         "Stake activated",
         `Wallet ${shortAddress(event.wallet)}`,
         `Stake ${shortAddress(event.stakePubkey)} · ${formatSolAmount(event.sol)} SOL`,
+        formatValidatorLine(event.voter, event.validatorName),
         `State: ${transition}`,
+        event.activationLine,
       ].join("\n"),
     );
   }
@@ -866,6 +1001,7 @@ export async function pollUserNotifications(
     const currency = await getUserCurrency(telegramUserId);
     const quoteNow = await getSolFiatPrice(currency);
     const stakeEvents = detectStakeEvents(prior.stakes, accountsByWallet, timing);
+    await enrichActivatedValidatorNames(stakeEvents);
     const { events: rewardEvents, scannedThroughEpoch } = await detectRewardEvents(
       conn,
       accountsByWallet,
