@@ -41,6 +41,8 @@ export type NotifyStakeSnapshot = {
   state: StakeActivationState;
   wallet: string;
   lamports: number;
+  /** Vote account at last poll — kept so closed/withdrawn stakes can still name the validator. */
+  voter: string | null;
 };
 
 export type UserNotifyState = {
@@ -91,6 +93,10 @@ export type NotifyEvent =
       fromState: StakeActivationState | null;
       toState: StakeActivationState | null;
       sol: number;
+      /** Vote account pubkey when known (live account or last-seen snapshot). */
+      voter: string | null;
+      /** Vortex display name when resolved. */
+      validatorName: string | null;
       /** Human-readable withdraw / cooldown line for the alert body. */
       withdrawLine: string;
     };
@@ -162,6 +168,7 @@ function parseUserState(value: unknown): UserNotifyState | null {
         state,
         wallet: s.wallet,
         lamports: s.lamports,
+        voter: typeof s.voter === "string" && s.voter.trim() !== "" ? s.voter.trim() : null,
       };
     }
   }
@@ -338,6 +345,7 @@ function snapshotFromAccounts(
         state: account.state,
         wallet,
         lamports: account.lamports,
+        voter: account.voter ?? null,
       };
     }
   }
@@ -629,25 +637,35 @@ function activatedWaitLine(
   });
 }
 
-/** Fill Vortex validator display names onto activated events (best-effort). */
-export async function enrichActivatedValidatorNames(events: NotifyEvent[]): Promise<void> {
-  const activated = events.filter(
-    (event): event is Extract<NotifyEvent, { kind: "activated" }> =>
-      event.kind === "activated" && Boolean(event.voter),
+/**
+ * Fill Vortex validator display names onto activate/deactivate events (best-effort).
+ * Prefer `enrichStakeValidatorNames`; the old name remains as an alias.
+ */
+export async function enrichStakeValidatorNames(events: NotifyEvent[]): Promise<void> {
+  const named = events.filter(
+    (
+      event,
+    ): event is Extract<NotifyEvent, { kind: "activated" | "deactivated" }> =>
+      (event.kind === "activated" || event.kind === "deactivated") && Boolean(event.voter),
   );
-  if (activated.length === 0) {
+  if (named.length === 0) {
     return;
   }
 
   const names = await lookupValidatorNames(
-    activated.map((event) => event.voter!).filter(Boolean),
+    named.map((event) => event.voter!).filter(Boolean),
   );
-  for (const event of activated) {
+  for (const event of named) {
     if (!event.voter) {
       continue;
     }
     event.validatorName = names.get(event.voter) ?? null;
   }
+}
+
+/** @deprecated Use enrichStakeValidatorNames — kept for call-site compatibility. */
+export async function enrichActivatedValidatorNames(events: NotifyEvent[]): Promise<void> {
+  await enrichStakeValidatorNames(events);
 }
 
 /**
@@ -675,7 +693,7 @@ export function detectInFlightPrimeEvents(
         fromState: null,
         toState: snap.state,
         sol,
-        voter: account?.voter ?? null,
+        voter: account?.voter ?? snap.voter ?? null,
         validatorName: null,
         activationLine: activatedWaitLine(snap.state, account, timing),
       });
@@ -687,6 +705,8 @@ export function detectInFlightPrimeEvents(
         fromState: "active",
         toState: snap.state,
         sol,
+        voter: account?.voter ?? snap.voter ?? null,
+        validatorName: null,
         withdrawLine: deactivatedWithdrawLine(snap.state, account, timing),
       });
     }
@@ -732,6 +752,8 @@ export function detectStakeEvents(
           fromState: null,
           toState: snap.state,
           sol,
+          voter: account?.voter ?? snap.voter ?? null,
+          validatorName: null,
           withdrawLine: deactivatedWithdrawLine(snap.state, account, timing),
         });
       }
@@ -772,6 +794,8 @@ export function detectStakeEvents(
         fromState: prev.state,
         toState: snap.state,
         sol,
+        voter: account?.voter ?? prev.voter ?? snap.voter ?? null,
+        validatorName: null,
         withdrawLine: deactivatedWithdrawLine(snap.state, account, timing),
       });
     }
@@ -791,6 +815,8 @@ export function detectStakeEvents(
       fromState: prev.state,
       toState: null,
       sol: lamportsToSol(prev.lamports),
+      voter: prev.voter ?? null,
+      validatorName: null,
       withdrawLine: deactivatedWithdrawLine(null, undefined, timing),
     });
   }
@@ -936,6 +962,7 @@ export function formatNotifyEvents(events: NotifyEvent[]): string[] {
         "Stake deactivated / unstaked",
         `Wallet ${shortAddress(event.wallet)}`,
         `Stake ${shortAddress(event.stakePubkey)} · ${formatSolAmount(event.sol)} SOL`,
+        formatValidatorLine(event.voter, event.validatorName),
         `State: ${transition}`,
         event.withdrawLine,
       ].join("\n"),
@@ -1033,7 +1060,7 @@ export async function pollUserNotifications(
     if (!prior.primed) {
       const stakes = snapshotFromAccounts(accountsByWallet);
       const primeEvents = detectInFlightPrimeEvents(accountsByWallet, timing);
-      await enrichActivatedValidatorNames(primeEvents);
+      await enrichStakeValidatorNames(primeEvents);
       const state = await updateUserState(telegramUserId, (current) => ({
         ...current,
         primed: true,
@@ -1048,7 +1075,7 @@ export async function pollUserNotifications(
     const currency = await getUserCurrency(telegramUserId);
     const quoteNow = await getSolFiatPrice(currency);
     const stakeEvents = detectStakeEvents(prior.stakes, accountsByWallet, timing);
-    await enrichActivatedValidatorNames(stakeEvents);
+    await enrichStakeValidatorNames(stakeEvents);
     const { events: rewardEvents, scannedThroughEpoch } = await detectRewardEvents(
       conn,
       accountsByWallet,
