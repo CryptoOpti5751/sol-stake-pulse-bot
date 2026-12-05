@@ -674,6 +674,7 @@ export function createBot(token: string): Telegraf {
         [
           "Staking notifications enabled.",
           `You will be alerted on new epoch inflation rewards (with CoinGecko ${currency.toUpperCase()}) and stake activate/deactivate.`,
+          "Deactivate alerts include epochs/ETA until inactive and withdrawable (or say withdrawable now / already closed).",
           "The next background poll baselines your current stake state silently (no backlog spam).",
           "",
           formatNotifyStatus(state, wallets.length),

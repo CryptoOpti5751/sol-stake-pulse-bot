@@ -27,6 +27,10 @@ export type StakeAccountSummary = {
   voter: string | null;
   staker: string | null;
   withdrawer: string | null;
+  /** Delegation activation epoch, when present. */
+  activationEpoch: number | null;
+  /** Delegation deactivation epoch, when present (u64 max means not deactivating). */
+  deactivationEpoch: number | null;
 };
 
 export type WalletStakeSummary = {
@@ -118,6 +122,17 @@ function parseEpoch(value: unknown): bigint | null {
   return null;
 }
 
+/** Convert an epoch bigint to a safe JS number; drop u64::MAX-style sentinels. */
+function epochToSafeNumber(value: bigint | null): number | null {
+  if (value === null) {
+    return null;
+  }
+  if (value < 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) {
+    return null;
+  }
+  return Number(value);
+}
+
 function parseStakeAccount(
   pubkey: PublicKey,
   account: AccountInfo<ParsedAccountData>,
@@ -156,6 +171,8 @@ function parseStakeAccount(
     voter: info?.stake?.delegation?.voter ?? null,
     staker: info?.meta?.authorized?.staker ?? null,
     withdrawer: info?.meta?.authorized?.withdrawer ?? null,
+    activationEpoch: epochToSafeNumber(activationEpoch),
+    deactivationEpoch: epochToSafeNumber(deactivationEpoch),
   };
 }
 
