@@ -8,7 +8,7 @@ function required(name: string): string {
   return value;
 }
 
-const DEFAULT_NOTIFY_POLL_MS = 5 * 60 * 1000;
+const DEFAULT_NOTIFY_POLL_MS = 60 * 1000;
 
 function optionalPositiveInt(name: string, fallback: number): number {
   const raw = process.env[name]?.trim();
