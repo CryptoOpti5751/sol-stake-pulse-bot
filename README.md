@@ -82,7 +82,7 @@ Wallet state is stored in `data/wallets.json` (gitignored), keyed by Telegram us
 
 `/rewards` pulls **lifetime** authority rewards from the free [Vortex](https://api.vx.tools/llms.txt) API (`/stake/authority/rewards`, role `withdrawer`, falling back to `staker`). That stream includes stake accounts that are now inactive or closed. The bot aggregates every epoch’s SOL, shows a lifetime total (SOL + fiat now), lists the most recent ~15 reward epochs as compact two-line blocks with fiat then/now, and caps the message so Telegram limits are respected. When more epochs exist, an inline **Show older** button pages backward in ~15-epoch batches (**Show newer** walks back toward the latest); the lifetime header/totals stay fixed. **Export CSV** always appears and sends a Telegram document of the full per-`(epoch, stakeAccount)` history (plus useful Vortex columns). Paging/CSV use short opaque callback tokens with a server-side session under `data/rewards-sessions.json` (detail cache in `data/rewards-cache/`). Every fiat figure is still from CoinGecko Pro. No Vortex API key is required.
 
-`/notify on` starts a background poll of your saved wallets. The first poll baselines silently; later polls Telegram you for new epoch inflation rewards (SOL + CoinGecko fiat now), stake activated, and stake deactivated / unstaked.
+`/notify on` starts a background poll of your saved wallets. The first poll baselines silently; later polls Telegram you for new epoch inflation rewards (SOL + CoinGecko fiat now), stake activated, and stake deactivated / unstaked. Deactivate alerts include cooldown wait info when the stake is still `deactivating` (epochs remaining until inactive/withdrawable, plus an approximate wall-clock ETA from the RPC epoch schedule / slot timing when available); if the stake is already `inactive` or closed/withdrawn, the alert says it is withdrawable now / already closed instead of inventing a countdown.
 
 ## How Coingecko API is used
 
@@ -100,7 +100,7 @@ Wherever a price is shown, the bot attributes: **Data by CoinGecko API**. Guide:
 - Addresses are validated as base58 32-byte pubkeys before storage.
 - `/stakes` uses `@solana/web3.js` against `SOLANA_RPC_URL` to discover stake accounts where the wallet is staker or withdrawer (active / activating / deactivating / inactive) and aggregates balances per wallet.
 - `/rewards` uses free Vortex `/stake/authority/rewards` (jsonl, lamports) for lifetime withdrawer/staker reward history, plus Vortex `/epoch` for epoch dates; CoinGecko Pro prices the displayed rows.
-- Background notifications still re-use stake discovery + RPC `getInflationReward` for newly completed epochs, comparing last-seen stake activation state to detect activate / deactivate / unstake.
+- Background notifications still re-use stake discovery + RPC `getInflationReward` for newly completed epochs, comparing last-seen stake activation state to detect activate / deactivate / unstake. Deactivate wait ETAs use `deactivationEpoch` with `getEpochInfo` / `getEpochSchedule` (falling back to ~2–2.5 day epochs if schedule timing is missing).
 
 ## Screenshots
 

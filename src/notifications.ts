@@ -20,6 +20,12 @@ const LAMPORTS_PER_SOL = 1_000_000_000;
 const REWARD_ADDRESS_CHUNK = 64;
 /** Cap how many newly completed epochs we scan per poll (safety against backlog). */
 const MAX_REWARD_EPOCHS_PER_POLL = 5;
+/** Solana mainnet target slot time — used with epoch schedule for wall-clock ETA. */
+const MS_PER_SLOT = 400;
+/** Fallback ~2.25-day epoch when slot schedule timing is unavailable. */
+const FALLBACK_EPOCH_MS = Math.round(2.25 * 24 * 60 * 60 * 1000);
+/** Solana uses u64::MAX for “not deactivating”; ignore those for cooldown math. */
+const MAX_SAFE_DEACTIVATION_EPOCH = Number.MAX_SAFE_INTEGER;
 
 export type NotifyStakeSnapshot = {
   state: StakeActivationState;
@@ -55,13 +61,32 @@ export type NotifyEvent =
       currency: string;
     }
   | {
-      kind: "activated" | "deactivated";
+      kind: "activated";
       wallet: string;
       stakePubkey: string;
       fromState: StakeActivationState | null;
       toState: StakeActivationState | null;
       sol: number;
+    }
+  | {
+      kind: "deactivated";
+      wallet: string;
+      stakePubkey: string;
+      fromState: StakeActivationState | null;
+      toState: StakeActivationState | null;
+      sol: number;
+      /** Human-readable withdraw / cooldown line for the alert body. */
+      withdrawLine: string;
     };
+
+/** Slot/epoch timing used to estimate wall-clock wait until withdrawable. */
+export type EpochTiming = {
+  currentEpoch: number;
+  slotIndex: number;
+  slotsInEpoch: number;
+  /** Prefer RPC epoch schedule; fall back to current epoch length. */
+  slotsPerEpoch: number | null;
+};
 
 let writeQueue: Promise<void> = Promise.resolve();
 let pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -301,17 +326,158 @@ function snapshotFromAccounts(
   return stakes;
 }
 
+function indexAccountsByPubkey(
+  accountsByWallet: Map<string, StakeAccountSummary[]>,
+): Map<string, StakeAccountSummary> {
+  const byPubkey = new Map<string, StakeAccountSummary>();
+  for (const accounts of accountsByWallet.values()) {
+    for (const account of accounts) {
+      byPubkey.set(account.pubkey, account);
+    }
+  }
+  return byPubkey;
+}
+
+/**
+ * Epochs until the stake is inactive/withdrawable.
+ * Withdrawable once currentEpoch > deactivationEpoch.
+ */
+export function epochsUntilWithdrawable(
+  deactivationEpoch: number,
+  currentEpoch: number,
+): number {
+  return Math.max(0, Math.floor(deactivationEpoch) - Math.floor(currentEpoch) + 1);
+}
+
+function isUsableDeactivationEpoch(value: number | null | undefined): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isFinite(value) &&
+    value >= 0 &&
+    value <= MAX_SAFE_DEACTIVATION_EPOCH
+  );
+}
+
+/** Format a coarse wall-clock duration for Telegram alerts. */
+export function formatApproxDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) {
+    return "~now";
+  }
+  const totalMinutes = Math.max(1, Math.round(ms / (60 * 1000)));
+  if (totalMinutes < 60) {
+    return `~${totalMinutes} minute${totalMinutes === 1 ? "" : "s"}`;
+  }
+  const totalHours = Math.round(ms / (60 * 60 * 1000));
+  if (totalHours < 48) {
+    return `~${totalHours} hour${totalHours === 1 ? "" : "s"}`;
+  }
+  const days = Math.round((ms / (24 * 60 * 60 * 1000)) * 10) / 10;
+  if (Number.isInteger(days)) {
+    return `~${days} day${days === 1 ? "" : "s"}`;
+  }
+  return `~${days} days`;
+}
+
+/**
+ * Estimate milliseconds until the start of the first epoch after deactivationEpoch.
+ * Uses remaining slots in the current epoch + full epochs from the schedule when available.
+ */
+export function estimateMsUntilWithdrawable(
+  deactivationEpoch: number,
+  timing: EpochTiming,
+): number | null {
+  const epochsLeft = epochsUntilWithdrawable(deactivationEpoch, timing.currentEpoch);
+  if (epochsLeft <= 0) {
+    return 0;
+  }
+
+  const slotsInEpoch =
+    timing.slotsInEpoch > 0
+      ? timing.slotsInEpoch
+      : timing.slotsPerEpoch && timing.slotsPerEpoch > 0
+        ? timing.slotsPerEpoch
+        : null;
+  const slotsPerEpoch =
+    timing.slotsPerEpoch && timing.slotsPerEpoch > 0
+      ? timing.slotsPerEpoch
+      : slotsInEpoch;
+
+  if (slotsInEpoch && slotsPerEpoch) {
+    const remainingInCurrent = Math.max(0, slotsInEpoch - Math.max(0, timing.slotIndex));
+    const slotsLeft = remainingInCurrent + Math.max(0, epochsLeft - 1) * slotsPerEpoch;
+    return slotsLeft * MS_PER_SLOT;
+  }
+
+  // No slot schedule — fall back to ~2–2.5 day epochs.
+  return epochsLeft * FALLBACK_EPOCH_MS;
+}
+
+/**
+ * Build the withdraw/cooldown line for a deactivate alert.
+ * Closed / inactive → ready now (no fake countdown). Deactivating → epochs + ETA.
+ */
+export function formatWithdrawCooldownLine(input: {
+  toState: StakeActivationState | null;
+  deactivationEpoch: number | null;
+  timing: EpochTiming | null;
+}): string {
+  if (input.toState === null) {
+    return "Already closed / withdrawn — no cooldown remaining.";
+  }
+  if (input.toState === "inactive") {
+    return "Withdrawable now (inactive).";
+  }
+  if (input.toState !== "deactivating") {
+    return "Cooldown timing unavailable.";
+  }
+
+  if (!input.timing || !isUsableDeactivationEpoch(input.deactivationEpoch)) {
+    return "Cooling down until inactive/withdrawable (timing unavailable).";
+  }
+
+  const epochsLeft = epochsUntilWithdrawable(
+    input.deactivationEpoch,
+    input.timing.currentEpoch,
+  );
+  if (epochsLeft <= 0) {
+    return "Withdrawable now (inactive).";
+  }
+
+  const etaMs = estimateMsUntilWithdrawable(input.deactivationEpoch, input.timing);
+  const epochLabel =
+    epochsLeft === 1 ? "≈1 epoch left" : `≈${epochsLeft} epochs left`;
+  if (etaMs === null) {
+    return `${epochLabel} until inactive/withdrawable.`;
+  }
+  return `${epochLabel} until inactive/withdrawable (${formatApproxDuration(etaMs)}).`;
+}
+
+function deactivatedWithdrawLine(
+  toState: StakeActivationState | null,
+  account: StakeAccountSummary | undefined,
+  timing: EpochTiming | null,
+): string {
+  return formatWithdrawCooldownLine({
+    toState,
+    deactivationEpoch: account?.deactivationEpoch ?? null,
+    timing,
+  });
+}
+
 /** Compare previous last-seen stake snapshots to the latest discovery results. */
 export function detectStakeEvents(
   previous: Record<string, NotifyStakeSnapshot>,
   currentAccounts: Map<string, StakeAccountSummary[]>,
+  timing: EpochTiming | null = null,
 ): NotifyEvent[] {
   const current = snapshotFromAccounts(currentAccounts);
+  const accountsByPubkey = indexAccountsByPubkey(currentAccounts);
   const events: NotifyEvent[] = [];
 
   for (const [pubkey, snap] of Object.entries(current)) {
     const prev = previous[pubkey];
     const sol = lamportsToSol(snap.lamports);
+    const account = accountsByPubkey.get(pubkey);
 
     if (!prev) {
       if (snap.state === "active" || snap.state === "activating") {
@@ -332,6 +498,7 @@ export function detectStakeEvents(
           fromState: null,
           toState: snap.state,
           sol,
+          withdrawLine: deactivatedWithdrawLine(snap.state, account, timing),
         });
       }
       continue;
@@ -368,6 +535,7 @@ export function detectStakeEvents(
         fromState: prev.state,
         toState: snap.state,
         sol,
+        withdrawLine: deactivatedWithdrawLine(snap.state, account, timing),
       });
     }
   }
@@ -386,6 +554,7 @@ export function detectStakeEvents(
       fromState: prev.state,
       toState: null,
       sol: lamportsToSol(prev.lamports),
+      withdrawLine: deactivatedWithdrawLine(null, undefined, timing),
     });
   }
 
@@ -529,6 +698,7 @@ export function formatNotifyEvents(events: NotifyEvent[]): string[] {
         `Wallet ${shortAddress(event.wallet)}`,
         `Stake ${shortAddress(event.stakePubkey)} · ${formatSolAmount(event.sol)} SOL`,
         `State: ${transition}`,
+        event.withdrawLine,
       ].join("\n"),
     );
   }
@@ -584,6 +754,24 @@ export async function pollUserNotifications(
     const currentEpoch = epochInfo.epoch;
     const lastCompleted = Math.max(0, currentEpoch - 1);
 
+    let slotsPerEpoch: number | null = null;
+    try {
+      const schedule = await withRpc("reading epoch schedule", () => conn.getEpochSchedule());
+      if (typeof schedule.slotsPerEpoch === "number" && schedule.slotsPerEpoch > 0) {
+        slotsPerEpoch = schedule.slotsPerEpoch;
+      }
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      console.warn(`Epoch schedule unavailable; using fallback epoch timing: ${detail}`);
+    }
+
+    const timing: EpochTiming = {
+      currentEpoch,
+      slotIndex: epochInfo.slotIndex,
+      slotsInEpoch: epochInfo.slotsInEpoch,
+      slotsPerEpoch,
+    };
+
     const accountsByWallet = new Map<string, StakeAccountSummary[]>();
     for (const wallet of wallets) {
       accountsByWallet.set(wallet, await discoverStakeAccounts(wallet));
@@ -604,7 +792,7 @@ export async function pollUserNotifications(
 
     const currency = await getUserCurrency(telegramUserId);
     const quoteNow = await getSolFiatPrice(currency);
-    const stakeEvents = detectStakeEvents(prior.stakes, accountsByWallet);
+    const stakeEvents = detectStakeEvents(prior.stakes, accountsByWallet, timing);
     const { events: rewardEvents, scannedThroughEpoch } = await detectRewardEvents(
       conn,
       accountsByWallet,
