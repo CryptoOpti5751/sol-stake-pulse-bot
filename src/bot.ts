@@ -677,6 +677,7 @@ export function createBot(token: string): Telegraf {
           "Activate alerts include validator name and epochs/ETA until active (hours + minutes).",
           "Deactivate alerts include validator name and epochs/ETA until inactive.",
           "When cooldown finishes you get a separate “SOL ready to withdraw” alert (timed near the epoch boundary, not only on the next poll).",
+          "After you close the stake account you get a “Stake withdrawn” confirmation.",
           "The next background poll baselines steady active stakes silently; in-flight activating/deactivating stakes still get a one-shot catch-up alert.",
           "",
           formatNotifyStatus(state, wallets.length),

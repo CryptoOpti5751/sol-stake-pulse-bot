@@ -110,6 +110,16 @@ export type NotifyEvent =
       sol: number;
       voter: string | null;
       validatorName: string | null;
+    }
+  | {
+      /** Stake account closed after cooldown (inactive → gone). */
+      kind: "withdrawn";
+      wallet: string;
+      stakePubkey: string;
+      fromState: StakeActivationState | null;
+      sol: number;
+      voter: string | null;
+      validatorName: string | null;
     };
 
 /** Slot/epoch timing used to estimate wall-clock wait until withdrawable. */
@@ -672,11 +682,12 @@ export async function enrichStakeValidatorNames(events: NotifyEvent[]): Promise<
       event,
     ): event is Extract<
       NotifyEvent,
-      { kind: "activated" | "deactivated" | "withdrawable" }
+      { kind: "activated" | "deactivated" | "withdrawable" | "withdrawn" }
     > =>
       (event.kind === "activated" ||
         event.kind === "deactivated" ||
-        event.kind === "withdrawable") &&
+        event.kind === "withdrawable" ||
+        event.kind === "withdrawn") &&
       Boolean(event.voter),
   );
   if (named.length === 0) {
@@ -875,6 +886,16 @@ export function detectStakeEvents(
       continue;
     }
     if (prev.state === "inactive") {
+      // Account closed after ready-to-withdraw — confirm withdrawal separately.
+      events.push({
+        kind: "withdrawn",
+        wallet: prev.wallet,
+        stakePubkey: pubkey,
+        fromState: prev.state,
+        sol: lamportsToSol(prev.lamports),
+        voter: prev.voter ?? null,
+        validatorName: null,
+      });
       continue;
     }
     events.push({
@@ -966,6 +987,7 @@ export function formatNotifyEvents(events: NotifyEvent[]): string[] {
   const activated = events.filter((e) => e.kind === "activated");
   const deactivated = events.filter((e) => e.kind === "deactivated");
   const withdrawable = events.filter((e) => e.kind === "withdrawable");
+  const withdrawn = events.filter((e) => e.kind === "withdrawn");
 
   const messages: string[] = [];
 
@@ -1053,6 +1075,24 @@ export function formatNotifyEvents(events: NotifyEvent[]): string[] {
         formatValidatorLine(event.voter, event.validatorName),
         `State: ${transition}`,
         "Cooldown finished — you can withdraw this stake now.",
+      ].join("\n"),
+    );
+  }
+
+  for (const event of withdrawn) {
+    if (event.kind !== "withdrawn") {
+      continue;
+    }
+    const transition =
+      event.fromState === null ? "closed/withdrawn" : `${event.fromState} → closed/withdrawn`;
+    messages.push(
+      [
+        "Stake withdrawn",
+        `Wallet ${shortAddress(event.wallet)}`,
+        `Stake ${shortAddress(event.stakePubkey)} · ${formatSolAmount(event.sol)} SOL`,
+        formatValidatorLine(event.voter, event.validatorName),
+        `State: ${transition}`,
+        "Stake account closed — SOL was withdrawn.",
       ].join("\n"),
     );
   }
