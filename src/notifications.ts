@@ -1042,18 +1042,25 @@ export function formatNotifyEvents(events: NotifyEvent[]): string[] {
       byEpoch.set(event.epoch, list);
     }
 
-    const lines: string[] = ["💰 <b>Epoch rewards</b>", ""];
-    for (const epoch of [...byEpoch.keys()].sort((a, b) => b - a)) {
+    // Option D mini-statement: title with epoch, total, one row per stake, price · CoinGecko.
+    const lines: string[] = [];
+    const epochs = [...byEpoch.keys()].sort((a, b) => b - a);
+    const footerPrice = rewards[0]!.priceNow;
+    const footerCurrency = rewards[0]!.currency;
+    const pair = `SOL/${footerCurrency.toUpperCase()}`;
+
+    for (const epoch of epochs) {
       const epochEvents = byEpoch.get(epoch)!;
       const totalSol = epochEvents.reduce((sum, e) => sum + e.sol, 0);
       const totalFiat = epochEvents.reduce((sum, e) => sum + e.fiatNow, 0);
-      const price = epochEvents[0]!.priceNow;
-      const currency = epochEvents[0]!.currency;
-      const pair = `SOL/${currency.toUpperCase()}`;
+      if (lines.length > 0) {
+        lines.push("");
+      }
       lines.push(
-        `<b>Epoch ${epoch}</b>`,
+        `💰 <b>Epoch ${epoch} rewards</b>`,
+        "",
         `Total   +${escapeHtml(formatRewardSol(totalSol))} SOL · ${escapeHtml(
-          formatFiatAmount(totalFiat, currency),
+          formatFiatAmount(totalFiat, footerCurrency),
         )}`,
         "",
       );
@@ -1061,15 +1068,16 @@ export function formatNotifyEvents(events: NotifyEvent[]): string[] {
         lines.push(
           `<code>${escapeHtml(shortAddress(event.wallet))}</code> / <code>${escapeHtml(
             shortAddress(event.stakePubkey),
-          )}</code>`,
-          `  +${escapeHtml(formatRewardSol(event.sol))} SOL · ${escapeHtml(
+          )}</code>    +${escapeHtml(formatRewardSol(event.sol))} SOL · ${escapeHtml(
             formatFiatAmount(event.fiatNow, event.currency),
           )}`,
         );
       }
-      lines.push("", `${escapeHtml(pair)} ${escapeHtml(formatFiatAmount(price, currency))}`);
     }
-    lines.push("Data by CoinGecko API");
+    lines.push(
+      "",
+      `${escapeHtml(pair)} ${escapeHtml(formatFiatAmount(footerPrice, footerCurrency))} · CoinGecko`,
+    );
     messages.push(lines.join("\n"));
   }
 
