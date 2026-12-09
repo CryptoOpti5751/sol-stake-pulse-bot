@@ -675,7 +675,7 @@ export function createBot(token: string): Telegraf {
           "Staking notifications enabled.",
           `You will be alerted on new epoch inflation rewards (with CoinGecko ${currency.toUpperCase()}) and stake activate/deactivate.`,
           "Activate alerts include validator name and epochs/ETA until active (hours + minutes).",
-          "Deactivate alerts include validator name and epochs/ETA until inactive.",
+          "Deactivate alerts include validator name and wallet-style remaining cooldown (hours/minutes until this epoch ends).",
           "When cooldown finishes you get a separate “Ready to withdraw” alert (timed near the epoch boundary, not only on the next poll).",
           "After you close the stake account you get a “Stake withdrawn” confirmation.",
           "Alerts use a compact card layout (amount + validator first).",

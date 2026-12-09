@@ -412,14 +412,55 @@ async function fetchInflationRewardsForEpoch(
   return out;
 }
 
+/**
+ * True once `currentEpoch` has advanced past `deactivationEpoch`
+ * (Solana: withdrawable when currentEpoch > deactivationEpoch).
+ */
+export function isEpochCooldownComplete(
+  deactivationEpoch: number,
+  currentEpoch: number,
+): boolean {
+  return Math.floor(deactivationEpoch) < Math.floor(currentEpoch);
+}
+
+/**
+ * Notify-layer state vs raw on-chain classification.
+ *
+ * Same-epoch activate+deactivate is `inactive` on-chain (already withdrawable),
+ * but major wallets still show an epoch-end countdown whenever
+ * `deactivationEpoch === currentEpoch`. Track those as `deactivating` for alerts
+ * so we show wallet-style remaining cooldown and only fire “ready to withdraw”
+ * after the epoch boundary.
+ */
+export function notifyTrackingState(
+  onChainState: StakeActivationState,
+  deactivationEpoch: number | null,
+  currentEpoch: number | null,
+): StakeActivationState {
+  if (
+    onChainState === "inactive" &&
+    currentEpoch !== null &&
+    isUsableDeactivationEpoch(deactivationEpoch) &&
+    !isEpochCooldownComplete(deactivationEpoch, currentEpoch)
+  ) {
+    return "deactivating";
+  }
+  return onChainState;
+}
+
 function snapshotFromAccounts(
   accountsByWallet: Map<string, StakeAccountSummary[]>,
+  currentEpoch: number | null = null,
 ): Record<string, NotifyStakeSnapshot> {
   const stakes: Record<string, NotifyStakeSnapshot> = {};
   for (const [wallet, accounts] of accountsByWallet) {
     for (const account of accounts) {
       stakes[account.pubkey] = {
-        state: account.state,
+        state: notifyTrackingState(
+          account.state,
+          account.deactivationEpoch ?? null,
+          currentEpoch,
+        ),
         wallet,
         lamports: account.lamports,
         voter: account.voter ?? null,
@@ -611,7 +652,8 @@ export function estimateMsUntilWithdrawable(
 
 /**
  * Build the withdraw/cooldown line for a deactivate alert.
- * Closed / inactive → ready now (no fake countdown). Deactivating → epochs + ETA.
+ * Prefer wallet-style remaining wall-clock cooldown while still cooling.
+ * Closed / cooldown-complete inactive → ready now (no fake countdown).
  */
 export function formatWithdrawCooldownLine(input: {
   toState: StakeActivationState | null;
@@ -622,6 +664,15 @@ export function formatWithdrawCooldownLine(input: {
     return "Already closed / withdrawn — no cooldown remaining.";
   }
   if (input.toState === "inactive") {
+    // Only claim "now" when the deactivation epoch has actually passed.
+    if (
+      input.timing &&
+      isUsableDeactivationEpoch(input.deactivationEpoch) &&
+      !isEpochCooldownComplete(input.deactivationEpoch, input.timing.currentEpoch)
+    ) {
+      // Same-epoch undelegate: on-chain inactive, wallets still show countdown.
+      return formatWalletStyleCooldownLine(input.deactivationEpoch, input.timing);
+    }
     return "Withdrawable now (inactive).";
   }
   if (input.toState !== "deactivating") {
@@ -629,7 +680,7 @@ export function formatWithdrawCooldownLine(input: {
   }
 
   if (!input.timing || !isUsableDeactivationEpoch(input.deactivationEpoch)) {
-    return "Cooling down until inactive/withdrawable (timing unavailable).";
+    return "Cooling down — withdrawable after this epoch ends (timing unavailable).";
   }
 
   const epochsLeft = epochsUntilWithdrawable(
@@ -640,13 +691,29 @@ export function formatWithdrawCooldownLine(input: {
     return "Withdrawable now (inactive).";
   }
 
-  const etaMs = estimateMsUntilWithdrawable(input.deactivationEpoch, input.timing);
-  const epochLabel =
-    epochsLeft === 1 ? "≈1 epoch left" : `≈${epochsLeft} epochs left`;
+  return formatWalletStyleCooldownLine(input.deactivationEpoch, input.timing);
+}
+
+/** Wallet-style remaining cooldown: lead with hours/minutes, not “≈N epochs”. */
+function formatWalletStyleCooldownLine(
+  deactivationEpoch: number,
+  timing: EpochTiming,
+): string {
+  const epochsLeft = epochsUntilWithdrawable(deactivationEpoch, timing.currentEpoch);
+  const etaMs = estimateMsUntilWithdrawable(deactivationEpoch, timing);
   if (etaMs === null) {
-    return `${epochLabel} until inactive/withdrawable.`;
+    if (epochsLeft <= 1) {
+      return "Withdrawable after this epoch ends.";
+    }
+    return `Withdrawable after ≈${epochsLeft} epochs.`;
   }
-  return `${epochLabel} until inactive/withdrawable (${formatApproxDuration(etaMs)}).`;
+  if (etaMs <= 0) {
+    return "Withdrawable now (inactive).";
+  }
+  if (epochsLeft <= 1) {
+    return `Withdrawable in ${formatApproxDuration(etaMs)} (cooling until this epoch ends).`;
+  }
+  return `Withdrawable in ${formatApproxDuration(etaMs)} (≈${epochsLeft} epochs left).`;
 }
 
 function isUsableActivationEpoch(value: number | null | undefined): value is number {
@@ -764,7 +831,7 @@ export function detectInFlightPrimeEvents(
   currentAccounts: Map<string, StakeAccountSummary[]>,
   timing: EpochTiming | null = null,
 ): NotifyEvent[] {
-  const current = snapshotFromAccounts(currentAccounts);
+  const current = snapshotFromAccounts(currentAccounts, timing?.currentEpoch ?? null);
   const accountsByPubkey = indexAccountsByPubkey(currentAccounts);
   const events: NotifyEvent[] = [];
 
@@ -822,7 +889,7 @@ export function detectStakeEvents(
   currentAccounts: Map<string, StakeAccountSummary[]>,
   timing: EpochTiming | null = null,
 ): NotifyEvent[] {
-  const current = snapshotFromAccounts(currentAccounts);
+  const current = snapshotFromAccounts(currentAccounts, timing?.currentEpoch ?? null);
   const accountsByPubkey = indexAccountsByPubkey(currentAccounts);
   const events: NotifyEvent[] = [];
 
@@ -857,7 +924,8 @@ export function detectStakeEvents(
           withdrawLine: deactivatedWithdrawLine(snap.state, account, timing),
         });
       } else if (snap.state === "inactive") {
-        // Newly seen inactive account — treat as ready to withdraw.
+        // Newly seen inactive with cooldown already finished (notify-layer).
+        // Same-epoch undelegate is tracked as deactivating above until epoch end.
         events.push({
           kind: "withdrawable",
           wallet: snap.wallet,
@@ -1276,11 +1344,6 @@ async function checkAndNotifyWithdrawable(
   const accounts = await discoverStakeAccounts(remembered.wallet);
   const account = accounts.find((entry) => entry.pubkey === stakePubkey) ?? null;
 
-  if (account && account.state !== "inactive") {
-    // Still cooling down — re-arm on next poll.
-    return;
-  }
-
   if (!account) {
     // Already withdrawn/closed before this timer — send the closed path once.
     const closed: NotifyEvent = {
@@ -1305,6 +1368,32 @@ async function checkAndNotifyWithdrawable(
       `Sent closed-stake alert to user ${telegramUserId} for stake ${shortAddress(stakePubkey)} (gone at withdraw-ready check).`,
     );
     return;
+  }
+
+  // Align with wallets: do not claim ready while still in the deactivation epoch
+  // (includes same-epoch undelegate, which is inactive on-chain but still counting down in UIs).
+  const deact = account.deactivationEpoch ?? remembered.deactivationEpoch ?? null;
+  if (account.state !== "inactive") {
+    // Still cooling down — re-arm on next poll.
+    return;
+  }
+  if (isUsableDeactivationEpoch(deact)) {
+    let currentEpoch: number;
+    try {
+      const epochInfo = await withRpc("reading epoch info for withdraw-ready check", () =>
+        connection().getEpochInfo(),
+      );
+      currentEpoch = epochInfo.epoch;
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      console.warn(
+        `Withdraw-ready epoch check failed for user ${telegramUserId} stake ${shortAddress(stakePubkey)}: ${detail}`,
+      );
+      return;
+    }
+    if (!isEpochCooldownComplete(deact, currentEpoch)) {
+      return;
+    }
   }
 
   const event: NotifyEvent = {
@@ -1409,7 +1498,7 @@ export async function pollUserNotifications(
     }
 
     if (!prior.primed) {
-      const stakes = snapshotFromAccounts(accountsByWallet);
+      const stakes = snapshotFromAccounts(accountsByWallet, currentEpoch);
       const primeEvents = detectInFlightPrimeEvents(accountsByWallet, timing);
       await enrichStakeValidatorNames(primeEvents);
       const state = await updateUserState(telegramUserId, (current) => ({
@@ -1437,7 +1526,7 @@ export async function pollUserNotifications(
     );
 
     const events = [...rewardEvents, ...stakeEvents];
-    const stakes = snapshotFromAccounts(accountsByWallet);
+    const stakes = snapshotFromAccounts(accountsByWallet, currentEpoch);
     const state = await updateUserState(telegramUserId, (current) => ({
       ...current,
       lastPollAt: new Date().toISOString(),
