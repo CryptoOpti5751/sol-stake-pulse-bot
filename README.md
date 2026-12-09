@@ -44,6 +44,36 @@ npm start
 
 Open the bot in Telegram and send `/start` or `/price`. You should see the current SOL quote (USD by default) with CoinGecko attribution. Change fiat with `/currency eur`.
 
+## Public testing (Railway + Telegram)
+
+The bot is safe to share widely (e.g. an X post) as long as deploy secrets stay in Railway env vars and user data is persisted on a volume.
+
+### Per-user privacy (already in code)
+
+- Tracked wallets, fiat preference, and `/notify` state are keyed by Telegram user id.
+- User A cannot list or manage user B’s wallets through bot commands.
+- Wallet/staking commands (`/addwallet`, `/wallets`, `/stakes`, `/rewards`, `/notify`, `/currency`, rewards buttons) only work in a **private DM**. Groups get a short redirect so addresses are not echoed in shared chats.
+- Solana addresses are still public on-chain; privacy here means other bot users (and group members) do not see your tracked list.
+
+### Railway checklist before posting the bot link
+
+1. Set `TELEGRAM_BOT_TOKEN` and `COINGECKO_API_KEY` as Railway variables (never commit `.env`).
+2. Attach a **persistent volume** and set `WALLET_DATA_DIR` to the mount path (for example `/data`). Without this, redeploys wipe everyone’s `wallets.json` / notify state.
+3. Optionally set a dedicated `SOLANA_RPC_URL` if the public mainnet endpoint rate-limits under load.
+4. Redeploy so the DM-only privacy build is live, then smoke-test: private `/addwallet` works; the same command in a group is refused.
+5. Share only the Telegram bot link (`https://t.me/SolStakePulseBot`). Ask followers to open a **private chat** and run `/start` — never paste seed phrases or private keys.
+
+### Suggested tester instructions (paste into X / Discord)
+
+```text
+Try SolStakePulseBot (private DM only):
+1. Open https://t.me/SolStakePulseBot
+2. /start
+3. /addwallet <your_solana_address>
+4. /stakes · /rewards · /notify on
+Do not share seed phrases. Each Telegram account has its own wallet list.
+```
+
 ## Commands
 
 | Command | Behavior |
@@ -112,6 +142,7 @@ Screenshots of `/start` and `/price` will be added once the live bot is demoed (
 src/
   index.ts          # entrypoint, graceful shutdown, notification poller
   bot.ts            # Telegraf handlers
+  privacy.ts        # private-DM guard for wallet/staking commands
   wallets.ts        # per-user wallet JSON store + pubkey validation
   currency.ts       # per-user fiat preference JSON store (default usd)
   stakes.ts         # Solana stake account discovery + formatting
