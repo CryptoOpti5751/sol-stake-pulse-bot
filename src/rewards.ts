@@ -190,24 +190,63 @@ function csvEscape(value: string): string {
   return value;
 }
 
+const MONTH_SHORT = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+] as const;
+
+/** `2026-03-04` → `Mar 4, 2026` (friendlier for new stakers than ISO). */
+function formatFriendlyDate(dateIso: string): string {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateIso.trim());
+  if (!match) {
+    return dateIso;
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (
+    !Number.isInteger(year) ||
+    !Number.isInteger(month) ||
+    !Number.isInteger(day) ||
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31
+  ) {
+    return dateIso;
+  }
+  return `${MONTH_SHORT[month - 1]} ${day}, ${year}`;
+}
+
 /**
- * Compact per-epoch blocks for Telegram — readable on narrow phones without a
- * wide monospace table, and still clear on tablet/desktop.
+ * Statement / bank-receipt epoch blocks for Telegram (Option C).
+ * Date-first, +SOL as the action line, fiat as a quieter “was / now” line.
  *
  * Example:
- *   Epoch 894  2026-03-04
- *   0.0082 SOL  $1.02 then / $1.08 now
+ *   Mar 4, 2026 · epoch 1104
+ *   +0.0372 SOL
+ *   was $5.12 · now $5.40
  */
-function formatCompactEpochBlocks(report: RewardsReport): string {
+function formatStatementEpochBlocks(report: RewardsReport): string {
   const blocks = report.rows.map((row) => {
-    const then =
+    const fiatLine =
       row.fiatThen === null
-        ? "n/a then"
-        : `${formatFiatAmount(row.fiatThen, report.currency)} then`;
-    const now = `${formatFiatAmount(row.fiatNow, report.currency)} now`;
+        ? `was n/a · now ${formatFiatAmount(row.fiatNow, report.currency)}`
+        : `was ${formatFiatAmount(row.fiatThen, report.currency)} · now ${formatFiatAmount(row.fiatNow, report.currency)}`;
     return [
-      `Epoch ${row.epoch}  ${row.dateIso}`,
-      `${formatRewardSol(row.sol)} SOL  ${then} / ${now}`,
+      `${formatFriendlyDate(row.dateIso)} · epoch ${row.epoch}`,
+      `+${formatRewardSol(row.sol)} SOL`,
+      fiatLine,
     ].join("\n");
   });
   return blocks.join("\n\n");
@@ -770,9 +809,9 @@ export async function buildRewardsReport(
 }
 
 /**
- * Format a rewards report for Telegram.
- * Epoch rows use short stacked blocks so narrow phones do not need a wide
- * monospace table. Send with `parse_mode: "HTML"` (text is escaped).
+ * Format a rewards report for Telegram as a statement / bank-receipt layout
+ * (Option C): lifetime total first, then date-first epoch entries with +SOL
+ * and a quieter was/now fiat line. Send with `parse_mode: "HTML"`.
  */
 export function formatRewardsReport(report: RewardsReport): string {
   const walletLabel =
@@ -781,57 +820,63 @@ export function formatRewardsReport(report: RewardsReport): string {
       : `${report.wallets.length} wallets`;
   const pair = `SOL/${report.currency.toUpperCase()}`;
   const roleLabel = report.rolesUsed.length > 0 ? report.rolesUsed.join("+") : "withdrawer";
+  const totalPages = Math.max(1, Math.ceil(report.epochsWithRewards / Math.max(1, report.pageSize)));
+  const pageNumber = Math.min(report.pageOffset + 1, totalPages);
 
-  const headerLines = [
-    `Rewards · ${walletLabel}`,
-    `Lifetime · role ${roleLabel} · stake accounts ever: ${report.stakeAccountCount}`,
+  const title = `<b>${escapeHtml("Rewards")}</b>`;
+  const walletLine = escapeHtml(walletLabel);
+  const totalSolLine = `<b>${escapeHtml(`${formatRewardSol(report.totalSol)} SOL`)}</b>`;
+  const totalFiatLine = escapeHtml(
+    `${formatFiatAmount(report.totalFiatNow, report.currency)} lifetime value now`,
+  );
+  const metaLine = escapeHtml(
     report.epochsWithRewards > 0
-      ? `Epochs with rewards: ${report.firstEpoch}–${report.lastEpoch} (${report.epochsWithRewards} epochs)`
-      : "Epochs with rewards: none yet",
-    `Lifetime total: ${formatRewardSol(report.totalSol)} SOL · ${formatFiatAmount(report.totalFiatNow, report.currency)} now`,
-  ];
+      ? `${report.stakeAccountCount} stake accounts · epochs ${report.firstEpoch}–${report.lastEpoch} · ${roleLabel}`
+      : `${report.stakeAccountCount} stake accounts · ${roleLabel}`,
+  );
 
   if (report.stakeAccountCount === 0 || report.epochsWithRewards === 0) {
     return [
-      ...headerLines,
+      title,
+      walletLine,
       "",
-      "No inflation rewards found in Vortex history for these wallets.",
-      "Includes inactive and closed stake accounts when indexed.",
-      "Data by CoinGecko API · rewards via Vortex",
-    ]
-      .map(escapeHtml)
-      .join("\n");
+      totalSolLine,
+      totalFiatLine,
+      "",
+      escapeHtml("No inflation rewards found in Vortex history for these wallets."),
+      escapeHtml("Includes inactive and closed stake accounts when indexed."),
+      "",
+      escapeHtml("Data by CoinGecko API · rewards via Vortex"),
+    ].join("\n");
   }
 
-  const rangeStart = report.pageOffset * report.pageSize + 1;
-  const rangeEnd = report.pageOffset * report.pageSize + report.rows.length;
-  let shownNote: string;
+  let pageLine: string;
   if (!report.hasOlder && !report.hasNewer) {
-    shownNote = "Reward epochs (fiat then/now):";
+    pageLine = "All reward epochs · newest first";
   } else if (report.pageOffset === 0) {
-    shownNote = `Recent ${report.rows.length} of ${report.epochsWithRewards} reward epochs (fiat then/now on rows below):`;
+    pageLine = `Page ${pageNumber} of ${totalPages} · newest first`;
   } else {
-    shownNote = `Older epochs ${rangeStart}–${rangeEnd} of ${report.epochsWithRewards} (fiat then/now on rows below):`;
+    pageLine = `Page ${pageNumber} of ${totalPages} · older epochs`;
   }
 
-  const shownThen =
-    report.totalFiatThen !== null
-      ? `Shown epochs: ${formatFiatAmount(report.totalFiatThen, report.currency)} then / ${formatFiatAmount(
-          report.rows.reduce((sum, row) => sum + row.fiatNow, 0),
-          report.currency,
-        )} now`
-      : null;
+  const rule = escapeHtml("────────────────");
+  const epochBlocks = escapeHtml(formatStatementEpochBlocks(report));
 
-  const epochBlocks = formatCompactEpochBlocks(report);
   return [
-    ...headerLines.map(escapeHtml),
+    title,
+    walletLine,
     "",
-    escapeHtml(shownNote),
-    ...(shownThen ? [escapeHtml(shownThen), ""] : [""]),
-    escapeHtml(epochBlocks),
+    totalSolLine,
+    totalFiatLine,
+    metaLine,
     "",
-    escapeHtml(`${pair} now: ${formatFiatAmount(report.priceNow, report.currency)}`),
-    escapeHtml("Data by CoinGecko API · rewards via Vortex"),
+    escapeHtml(pageLine),
+    "",
+    rule,
+    epochBlocks,
+    rule,
+    "",
+    escapeHtml(`${pair} ${formatFiatAmount(report.priceNow, report.currency)} · CoinGecko · Vortex`),
   ].join("\n");
 }
 
