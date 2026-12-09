@@ -12,7 +12,7 @@ import {
   type StakeAccountSummary,
   type StakeActivationState,
 } from "./stakes.js";
-import { formatValidatorLine, lookupValidatorNames } from "./validators.js";
+import { lookupValidatorNames } from "./validators.js";
 import { listUsersWithWallets, listWallets } from "./wallets.js";
 
 const DATA_DIR = process.env.WALLET_DATA_DIR?.trim() || path.join(process.cwd(), "data");
@@ -323,6 +323,49 @@ function shortAddress(address: string): string {
     return address;
   }
   return `${address.slice(0, 4)}…${address.slice(-4)}`;
+}
+
+/** Escape text for Telegram HTML parse mode. */
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function validatorDisplayName(voter: string | null, validatorName: string | null): string {
+  if (validatorName && validatorName.trim() !== "") {
+    return validatorName.trim();
+  }
+  if (voter) {
+    return shortAddress(voter);
+  }
+  return "unknown validator";
+}
+
+/** Option A compact card: bold title, amount·validator, detail, monospace ids. */
+function formatStakeAlertCard(input: {
+  emoji: string;
+  title: string;
+  sol: number;
+  voter: string | null;
+  validatorName: string | null;
+  detail: string;
+  wallet: string;
+  stakePubkey: string;
+}): string {
+  const amountLine = `${escapeHtml(formatSolAmount(input.sol))} SOL · ${escapeHtml(
+    validatorDisplayName(input.voter, input.validatorName),
+  )}`;
+  return [
+    `${input.emoji} <b>${escapeHtml(input.title)}</b>`,
+    "",
+    amountLine,
+    escapeHtml(input.detail),
+    "",
+    `Wallet  <code>${escapeHtml(shortAddress(input.wallet))}</code>`,
+    `Stake   <code>${escapeHtml(shortAddress(input.stakePubkey))}</code>`,
+  ].join("\n");
 }
 
 function formatRewardSol(sol: number): string {
@@ -999,7 +1042,7 @@ export function formatNotifyEvents(events: NotifyEvent[]): string[] {
       byEpoch.set(event.epoch, list);
     }
 
-    const lines = ["New epoch inflation rewards"];
+    const lines: string[] = ["💰 <b>Epoch rewards</b>", ""];
     for (const epoch of [...byEpoch.keys()].sort((a, b) => b - a)) {
       const epochEvents = byEpoch.get(epoch)!;
       const totalSol = epochEvents.reduce((sum, e) => sum + e.sol, 0);
@@ -1008,14 +1051,23 @@ export function formatNotifyEvents(events: NotifyEvent[]): string[] {
       const currency = epochEvents[0]!.currency;
       const pair = `SOL/${currency.toUpperCase()}`;
       lines.push(
-        `Epoch ${epoch}: ${formatRewardSol(totalSol)} SOL · ${formatFiatAmount(totalFiat, currency)} now`,
+        `<b>Epoch ${epoch}</b>`,
+        `Total   +${escapeHtml(formatRewardSol(totalSol))} SOL · ${escapeHtml(
+          formatFiatAmount(totalFiat, currency),
+        )}`,
+        "",
       );
       for (const event of epochEvents) {
         lines.push(
-          `  ${shortAddress(event.wallet)} / ${shortAddress(event.stakePubkey)}: ${formatRewardSol(event.sol)} SOL · ${formatFiatAmount(event.fiatNow, event.currency)}`,
+          `<code>${escapeHtml(shortAddress(event.wallet))}</code> / <code>${escapeHtml(
+            shortAddress(event.stakePubkey),
+          )}</code>`,
+          `  +${escapeHtml(formatRewardSol(event.sol))} SOL · ${escapeHtml(
+            formatFiatAmount(event.fiatNow, event.currency),
+          )}`,
         );
       }
-      lines.push(`${pair}: ${formatFiatAmount(price, currency)}`);
+      lines.push("", `${escapeHtml(pair)} ${escapeHtml(formatFiatAmount(price, currency))}`);
     }
     lines.push("Data by CoinGecko API");
     messages.push(lines.join("\n"));
@@ -1025,19 +1077,18 @@ export function formatNotifyEvents(events: NotifyEvent[]): string[] {
     if (event.kind !== "activated") {
       continue;
     }
-    const transition =
-      event.fromState === null
-        ? `new (${event.toState})`
-        : `${event.fromState} → ${event.toState}`;
+    const title = event.toState === "active" ? "Stake active" : "Stake activating";
     messages.push(
-      [
-        "Stake activated",
-        `Wallet ${shortAddress(event.wallet)}`,
-        `Stake ${shortAddress(event.stakePubkey)} · ${formatSolAmount(event.sol)} SOL`,
-        formatValidatorLine(event.voter, event.validatorName),
-        `State: ${transition}`,
-        event.activationLine,
-      ].join("\n"),
+      formatStakeAlertCard({
+        emoji: "🔵",
+        title,
+        sol: event.sol,
+        voter: event.voter,
+        validatorName: event.validatorName,
+        detail: event.activationLine,
+        wallet: event.wallet,
+        stakePubkey: event.stakePubkey,
+      }),
     );
   }
 
@@ -1045,19 +1096,18 @@ export function formatNotifyEvents(events: NotifyEvent[]): string[] {
     if (event.kind !== "deactivated") {
       continue;
     }
-    const transition =
-      event.toState === null
-        ? `${event.fromState} → closed/unstaked`
-        : `${event.fromState} → ${event.toState}`;
+    const closed = event.toState === null;
     messages.push(
-      [
-        "Stake deactivated / unstaked",
-        `Wallet ${shortAddress(event.wallet)}`,
-        `Stake ${shortAddress(event.stakePubkey)} · ${formatSolAmount(event.sol)} SOL`,
-        formatValidatorLine(event.voter, event.validatorName),
-        `State: ${transition}`,
-        event.withdrawLine,
-      ].join("\n"),
+      formatStakeAlertCard({
+        emoji: closed ? "⚪" : "🟠",
+        title: closed ? "Stake closed" : "Unstaking started",
+        sol: event.sol,
+        voter: event.voter,
+        validatorName: event.validatorName,
+        detail: event.withdrawLine,
+        wallet: event.wallet,
+        stakePubkey: event.stakePubkey,
+      }),
     );
   }
 
@@ -1065,17 +1115,17 @@ export function formatNotifyEvents(events: NotifyEvent[]): string[] {
     if (event.kind !== "withdrawable") {
       continue;
     }
-    const transition =
-      event.fromState === null ? "inactive (withdrawable)" : `${event.fromState} → inactive`;
     messages.push(
-      [
-        "SOL ready to withdraw",
-        `Wallet ${shortAddress(event.wallet)}`,
-        `Stake ${shortAddress(event.stakePubkey)} · ${formatSolAmount(event.sol)} SOL`,
-        formatValidatorLine(event.voter, event.validatorName),
-        `State: ${transition}`,
-        "Cooldown finished — you can withdraw this stake now.",
-      ].join("\n"),
+      formatStakeAlertCard({
+        emoji: "🟢",
+        title: "Ready to withdraw",
+        sol: event.sol,
+        voter: event.voter,
+        validatorName: event.validatorName,
+        detail: "Cooldown finished — withdraw anytime.",
+        wallet: event.wallet,
+        stakePubkey: event.stakePubkey,
+      }),
     );
   }
 
@@ -1083,17 +1133,17 @@ export function formatNotifyEvents(events: NotifyEvent[]): string[] {
     if (event.kind !== "withdrawn") {
       continue;
     }
-    const transition =
-      event.fromState === null ? "closed/withdrawn" : `${event.fromState} → closed/withdrawn`;
     messages.push(
-      [
-        "Stake withdrawn",
-        `Wallet ${shortAddress(event.wallet)}`,
-        `Stake ${shortAddress(event.stakePubkey)} · ${formatSolAmount(event.sol)} SOL`,
-        formatValidatorLine(event.voter, event.validatorName),
-        `State: ${transition}`,
-        "Stake account closed — SOL was withdrawn.",
-      ].join("\n"),
+      formatStakeAlertCard({
+        emoji: "⚪",
+        title: "Stake withdrawn",
+        sol: event.sol,
+        voter: event.voter,
+        validatorName: event.validatorName,
+        detail: "Stake account closed — SOL withdrawn.",
+        wallet: event.wallet,
+        stakePubkey: event.stakePubkey,
+      }),
     );
   }
 
@@ -1408,7 +1458,7 @@ async function deliverEvents(
   const messages = formatNotifyEvents(events);
   for (const text of messages) {
     try {
-      await bot.telegram.sendMessage(telegramUserId, text);
+      await bot.telegram.sendMessage(telegramUserId, text, { parse_mode: "HTML" });
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       console.error(`Failed to send notification to ${telegramUserId}:`, detail);
