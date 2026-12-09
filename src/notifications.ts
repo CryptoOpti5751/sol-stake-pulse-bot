@@ -364,8 +364,8 @@ function formatStakeAlertCard(input: {
     amountLine,
     escapeHtml(input.detail),
     "",
-    `Wallet  <code>${escapeHtml(shortAddress(input.wallet))}</code>`,
-    `Stake   <code>${escapeHtml(shortAddress(input.stakePubkey))}</code>`,
+    `Wallet           <code>${escapeHtml(shortAddress(input.wallet))}</code>`,
+    `Staking account  <code>${escapeHtml(shortAddress(input.stakePubkey))}</code>`,
   ].join("\n");
 }
 
