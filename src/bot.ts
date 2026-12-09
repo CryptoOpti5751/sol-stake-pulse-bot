@@ -37,6 +37,7 @@ import {
   summarizeWalletStakes,
   type WalletStakeSummary,
 } from "./stakes.js";
+import { isPrivateTelegramChat, PRIVATE_CHAT_REQUIRED } from "./privacy.js";
 import { addWallet, isValidSolanaAddress, listWallets, removeWallet } from "./wallets.js";
 
 const HELP = [
@@ -52,6 +53,8 @@ const HELP = [
   "/stakes [solana_address] [options] — stake accounts for your wallets (or one address); options: state, validator, sort",
   "/rewards [solana_address] — lifetime inflation rewards (incl. inactive/closed) with fiat then/now; Show older / Export CSV buttons",
   "/notify [on|off|status] — enable, disable, or check staking notifications",
+  "",
+  "Privacy: use a private DM for wallet/staking commands. Tracked wallets are stored per Telegram user and are not shown to other users.",
 ].join("\n");
 
 function commandArg(text: string | undefined): string {
@@ -192,6 +195,20 @@ function requireUserId(ctx: { from?: { id: number } }): number | null {
   return ctx.from?.id ?? null;
 }
 
+type ChatTypedCtx = {
+  chat?: { type?: string };
+  reply: (text: string) => Promise<unknown>;
+};
+
+/** Reject group/channel use for commands that can expose tracked wallets. */
+async function requirePrivateChat(ctx: ChatTypedCtx): Promise<boolean> {
+  if (isPrivateTelegramChat(ctx.chat?.type)) {
+    return true;
+  }
+  await ctx.reply(PRIVATE_CHAT_REQUIRED);
+  return false;
+}
+
 /**
  * Telegram returns 400 "message is not modified" when editMessageText is called
  * with the same text + reply_markup already on the message. That is benign for
@@ -240,10 +257,16 @@ export function createBot(token: string): Telegraf {
     const userId = requireUserId(ctx);
     const currency = userId === null ? DEFAULT_FIAT : await getUserCurrency(userId);
     const priceBlock = await solPriceBlock(currency);
+    const privacyLine = isPrivateTelegramChat(ctx.chat?.type)
+      ? "You are in a private chat — wallet tracking stays between you and this bot."
+      : "Open a private DM with this bot before /addwallet or other wallet commands so group members cannot see your addresses.";
     await ctx.reply(
       [
         "Welcome to SolStakePulseBot.",
         "Track Solana native staking rewards for your wallets.",
+        "",
+        privacyLine,
+        "Each Telegram user has their own wallet list, fiat preference, and notification settings.",
         "",
         HELP,
         "",
@@ -262,6 +285,9 @@ export function createBot(token: string): Telegraf {
     const userId = requireUserId(ctx);
     if (userId === null) {
       await ctx.reply("Could not identify your Telegram user.");
+      return;
+    }
+    if (!(await requirePrivateChat(ctx))) {
       return;
     }
 
@@ -336,6 +362,9 @@ export function createBot(token: string): Telegraf {
       await ctx.reply("Could not identify your Telegram user.");
       return;
     }
+    if (!(await requirePrivateChat(ctx))) {
+      return;
+    }
 
     const address = commandArg(ctx.message.text);
     if (!address) {
@@ -359,6 +388,9 @@ export function createBot(token: string): Telegraf {
     const userId = requireUserId(ctx);
     if (userId === null) {
       await ctx.reply("Could not identify your Telegram user.");
+      return;
+    }
+    if (!(await requirePrivateChat(ctx))) {
       return;
     }
 
@@ -386,6 +418,9 @@ export function createBot(token: string): Telegraf {
       await ctx.reply("Could not identify your Telegram user.");
       return;
     }
+    if (!(await requirePrivateChat(ctx))) {
+      return;
+    }
 
     const wallets = await listWallets(userId);
     if (wallets.length === 0) {
@@ -402,6 +437,9 @@ export function createBot(token: string): Telegraf {
     const userId = requireUserId(ctx);
     if (userId === null) {
       await ctx.reply("Could not identify your Telegram user.");
+      return;
+    }
+    if (!(await requirePrivateChat(ctx))) {
       return;
     }
 
@@ -460,6 +498,9 @@ export function createBot(token: string): Telegraf {
     const userId = requireUserId(ctx);
     if (userId === null) {
       await ctx.reply("Could not identify your Telegram user.");
+      return;
+    }
+    if (!(await requirePrivateChat(ctx))) {
       return;
     }
 
@@ -551,6 +592,12 @@ export function createBot(token: string): Telegraf {
       await ctx.answerCbQuery("Could not identify your Telegram user.");
       return;
     }
+    if (!isPrivateTelegramChat(ctx.chat?.type)) {
+      await ctx.answerCbQuery("Open a private DM with the bot for rewards paging.", {
+        show_alert: true,
+      });
+      return;
+    }
 
     const sessionId = ctx.match[1] ?? "";
     const pageOffset = Number(ctx.match[2] ?? "0");
@@ -636,6 +683,12 @@ export function createBot(token: string): Telegraf {
       await ctx.answerCbQuery("Could not identify your Telegram user.");
       return;
     }
+    if (!isPrivateTelegramChat(ctx.chat?.type)) {
+      await ctx.answerCbQuery("Open a private DM with the bot for CSV export.", {
+        show_alert: true,
+      });
+      return;
+    }
 
     const sessionId = ctx.match[1] ?? "";
     const session = await getRewardsSession(sessionId);
@@ -681,6 +734,9 @@ export function createBot(token: string): Telegraf {
     const userId = requireUserId(ctx);
     if (userId === null) {
       await ctx.reply("Could not identify your Telegram user.");
+      return;
+    }
+    if (!(await requirePrivateChat(ctx))) {
       return;
     }
 
