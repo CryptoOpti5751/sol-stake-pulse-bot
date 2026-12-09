@@ -2,6 +2,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { Connection, PublicKey, type InflationReward } from "@solana/web3.js";
 import type { Telegraf } from "telegraf";
+import { formatCoinGeckoAttributionHtml } from "./attribution.js";
 import { formatFiatAmount, getSolFiatPrice } from "./coingecko.js";
 import { config } from "./config.js";
 import { DEFAULT_FIAT, getUserCurrency } from "./currency.js";
@@ -1110,7 +1111,7 @@ export function formatNotifyEvents(events: NotifyEvent[]): string[] {
       byEpoch.set(event.epoch, list);
     }
 
-    // Option D mini-statement: title with epoch, total, one row per stake, price · CoinGecko.
+    // Option D mini-statement: title with epoch, total, one row per stake, CoinGecko price attribution.
     const lines: string[] = [];
     const epochs = [...byEpoch.keys()].sort((a, b) => b - a);
     const footerPrice = rewards[0]!.priceNow;
@@ -1144,7 +1145,8 @@ export function formatNotifyEvents(events: NotifyEvent[]): string[] {
     }
     lines.push(
       "",
-      `${escapeHtml(pair)} ${escapeHtml(formatFiatAmount(footerPrice, footerCurrency))} · CoinGecko`,
+      `${escapeHtml(pair)} ${escapeHtml(formatFiatAmount(footerPrice, footerCurrency))}`,
+      formatCoinGeckoAttributionHtml(),
     );
     messages.push(lines.join("\n"));
   }

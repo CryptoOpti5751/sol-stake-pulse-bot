@@ -3,6 +3,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import { finished } from "node:stream/promises";
+import { formatPriceAndRewardsAttributionHtml } from "./attribution.js";
 import {
   formatFiatAmount,
   getSolFiatPrice,
@@ -846,7 +847,7 @@ export function formatRewardsReport(report: RewardsReport): string {
       escapeHtml("No inflation rewards found in Vortex history for these wallets."),
       escapeHtml("Includes inactive and closed stake accounts when indexed."),
       "",
-      escapeHtml("Data by CoinGecko API · rewards via Vortex"),
+      formatPriceAndRewardsAttributionHtml(),
     ].join("\n");
   }
 
@@ -876,7 +877,8 @@ export function formatRewardsReport(report: RewardsReport): string {
     epochBlocks,
     rule,
     "",
-    escapeHtml(`${pair} ${formatFiatAmount(report.priceNow, report.currency)} · CoinGecko · Vortex`),
+    escapeHtml(`${pair} ${formatFiatAmount(report.priceNow, report.currency)}`),
+    formatPriceAndRewardsAttributionHtml(),
   ].join("\n");
 }
 
