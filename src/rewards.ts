@@ -66,6 +66,10 @@ export type RewardsReport = {
   priceNow: number;
   /** Roles used per wallet when fetching Vortex data. */
   rolesUsed: Array<"withdrawer" | "staker">;
+  /** When set, statement totals/meta describe the active filter set. */
+  filterSummary?: string[];
+  /** Unfiltered lifetime SOL (shown when filters are active). */
+  lifetimeTotalSol?: number;
 };
 
 export type LifetimeRewardBundle = {
@@ -148,11 +152,15 @@ function lamportsToSol(lamports: number): number {
   return lamports / LAMPORTS_PER_SOL;
 }
 
-function shortAddress(address: string): string {
+export function shortRewardsAddress(address: string): string {
   if (address.length <= 12) {
     return address;
   }
   return `${address.slice(0, 4)}…${address.slice(-4)}`;
+}
+
+function shortAddress(address: string): string {
+  return shortRewardsAddress(address);
 }
 
 /** Escape text for Telegram HTML parse mode. */
@@ -164,7 +172,7 @@ function escapeHtml(text: string): string {
 }
 
 /** SOL formatting that keeps sub-0.0001 rewards visible (up to lamport precision). */
-function formatRewardSol(sol: number): string {
+export function formatRewardSolForDisplay(sol: number): string {
   if (sol === 0) {
     return "0";
   }
@@ -175,6 +183,10 @@ function formatRewardSol(sol: number): string {
     minimumFractionDigits: 0,
     maximumFractionDigits: 9,
   });
+}
+
+function formatRewardSol(sol: number): string {
+  return formatRewardSolForDisplay(sol);
 }
 
 function formatSolCsv(lamports: number | null): string {
@@ -207,7 +219,7 @@ const MONTH_SHORT = [
 ] as const;
 
 /** `2026-03-04` → `Mar 4, 2026` (friendlier for new stakers than ISO). */
-function formatFriendlyDate(dateIso: string): string {
+export function formatFriendlyDateForRewards(dateIso: string): string {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateIso.trim());
   if (!match) {
     return dateIso;
@@ -227,6 +239,10 @@ function formatFriendlyDate(dateIso: string): string {
     return dateIso;
   }
   return `${MONTH_SHORT[month - 1]} ${day}, ${year}`;
+}
+
+function formatFriendlyDate(dateIso: string): string {
+  return formatFriendlyDateForRewards(dateIso);
 }
 
 /**
@@ -587,6 +603,13 @@ async function fetchRewardsForWallet(
   return asWithdrawer ?? asStaker;
 }
 
+export async function resolveRewardsEpochDateIso(
+  epoch: number,
+  newestEpoch: number,
+): Promise<string> {
+  return resolveEpochDateIso(epoch, newestEpoch);
+}
+
 async function resolveEpochDateIso(epoch: number, newestEpoch: number): Promise<string> {
   const url = new URL(`${VORTEX_BASE}/epoch`);
   url.searchParams.set("epoch", String(epoch));
@@ -781,6 +804,8 @@ export async function buildRewardsReportPage(
     totalFiatNow: totalSol * priceNow,
     priceNow,
     rolesUsed: [...bundle.rolesUsed],
+    filterSummary: undefined,
+    lifetimeTotalSol: undefined,
   };
 }
 
@@ -824,17 +849,33 @@ export function formatRewardsReport(report: RewardsReport): string {
   const totalPages = Math.max(1, Math.ceil(report.epochsWithRewards / Math.max(1, report.pageSize)));
   const pageNumber = Math.min(report.pageOffset + 1, totalPages);
 
+  const filtered = Boolean(report.filterSummary && report.filterSummary.length > 0);
   const title = `<b>${escapeHtml("Rewards")}</b>`;
   const walletLine = escapeHtml(walletLabel);
   const totalSolLine = `<b>${escapeHtml(`${formatRewardSol(report.totalSol)} SOL`)}</b>`;
   const totalFiatLine = escapeHtml(
-    `${formatFiatAmount(report.totalFiatNow, report.currency)} lifetime value now`,
+    filtered
+      ? `${formatFiatAmount(report.totalFiatNow, report.currency)} filtered value now`
+      : `${formatFiatAmount(report.totalFiatNow, report.currency)} lifetime value now`,
   );
   const metaLine = escapeHtml(
     report.epochsWithRewards > 0
       ? `${report.stakeAccountCount} stake accounts · epochs ${report.firstEpoch}–${report.lastEpoch} · ${roleLabel}`
       : `${report.stakeAccountCount} stake accounts · ${roleLabel}`,
   );
+  const filterLines =
+    filtered && report.filterSummary
+      ? [
+          escapeHtml(`Filters: ${report.filterSummary.join(" · ")}`),
+          ...(typeof report.lifetimeTotalSol === "number"
+            ? [
+                escapeHtml(
+                  `Lifetime (unfiltered): ${formatRewardSol(report.lifetimeTotalSol)} SOL`,
+                ),
+              ]
+            : []),
+        ]
+      : [];
 
   if (report.stakeAccountCount === 0 || report.epochsWithRewards === 0) {
     return [
@@ -843,9 +884,16 @@ export function formatRewardsReport(report: RewardsReport): string {
       "",
       totalSolLine,
       totalFiatLine,
+      ...filterLines,
       "",
-      escapeHtml("No inflation rewards found in Vortex history for these wallets."),
-      escapeHtml("Includes inactive and closed stake accounts when indexed."),
+      escapeHtml(
+        filtered
+          ? "No reward epochs match these filters."
+          : "No inflation rewards found in Vortex history for these wallets.",
+      ),
+      ...(filtered
+        ? []
+        : [escapeHtml("Includes inactive and closed stake accounts when indexed.")]),
       "",
       formatPriceAndRewardsAttributionHtml(),
     ].join("\n");
@@ -853,7 +901,9 @@ export function formatRewardsReport(report: RewardsReport): string {
 
   let pageLine: string;
   if (!report.hasOlder && !report.hasNewer) {
-    pageLine = "All reward epochs · newest first";
+    pageLine = filtered
+      ? "All matching reward epochs · newest first"
+      : "All reward epochs · newest first";
   } else if (report.pageOffset === 0) {
     pageLine = `Page ${pageNumber} of ${totalPages} · newest first`;
   } else {
@@ -870,6 +920,7 @@ export function formatRewardsReport(report: RewardsReport): string {
     totalSolLine,
     totalFiatLine,
     metaLine,
+    ...filterLines,
     "",
     escapeHtml(pageLine),
     "",
@@ -882,12 +933,13 @@ export function formatRewardsReport(report: RewardsReport): string {
   ].join("\n");
 }
 
-/** Inline keyboard for rewards paging + CSV. callback_data stays well under 64 bytes. */
+/** Inline keyboard for rewards paging + filters/expand/CSV. callback_data under 64 bytes. */
 export function rewardsInlineKeyboard(
   sessionId: string,
   pageOffset: number,
   hasOlder: boolean,
   hasNewer: boolean,
+  options?: { filtersActive?: boolean },
 ): {
   inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
 } {
@@ -909,7 +961,68 @@ export function rewardsInlineKeyboard(
   if (navRow.length > 0) {
     rows.push(navRow);
   }
+  rows.push([
+    {
+      text: options?.filtersActive ? "Filters ●" : "Filters",
+      callback_data: `rf:${sessionId}`,
+    },
+    { text: "Expand epoch", callback_data: `rx:${sessionId}:0` },
+  ]);
   rows.push([{ text: "Export CSV", callback_data: `rc:${sessionId}` }]);
+  return { inline_keyboard: rows };
+}
+
+export function rewardsFiltersMenuKeyboard(sessionId: string): {
+  inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+} {
+  return {
+    inline_keyboard: [
+      [
+        { text: "Date range", callback_data: `rf:${sessionId}:d` },
+        { text: "Epoch range", callback_data: `rf:${sessionId}:e` },
+      ],
+      [
+        { text: "SOL range", callback_data: `rf:${sessionId}:s` },
+        { text: "Wallet", callback_data: `rf:${sessionId}:w:0` },
+      ],
+      [
+        { text: "Validator", callback_data: `rf:${sessionId}:v:0` },
+        { text: "Clear filters", callback_data: `rf:${sessionId}:c` },
+      ],
+      [{ text: "Back to rewards", callback_data: `rf:${sessionId}:b` }],
+    ],
+  };
+}
+
+export function rewardsExpandEpochKeyboard(
+  sessionId: string,
+  epochs: number[],
+  pickerPage: number,
+  hasMore: boolean,
+): {
+  inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+} {
+  const rows: Array<Array<{ text: string; callback_data: string }>> = [];
+  for (let i = 0; i < epochs.length; i += 3) {
+    const chunk = epochs.slice(i, i + 3);
+    rows.push(
+      chunk.map((epoch) => ({
+        text: String(epoch),
+        callback_data: `re:${sessionId}:${epoch}`,
+      })),
+    );
+  }
+  const nav: Array<{ text: string; callback_data: string }> = [];
+  if (pickerPage > 0) {
+    nav.push({ text: "Newer epochs", callback_data: `rx:${sessionId}:${pickerPage - 1}` });
+  }
+  if (hasMore) {
+    nav.push({ text: "Older epochs", callback_data: `rx:${sessionId}:${pickerPage + 1}` });
+  }
+  if (nav.length > 0) {
+    rows.push(nav);
+  }
+  rows.push([{ text: "Back to rewards", callback_data: `rf:${sessionId}:b` }]);
   return { inline_keyboard: rows };
 }
 

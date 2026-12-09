@@ -18,15 +18,33 @@ import {
   buildRewardsReport,
   buildRewardsReportPage,
   formatRewardsReport,
+  rewardsExpandEpochKeyboard,
+  rewardsFiltersMenuKeyboard,
   rewardsInlineKeyboard,
+  shortRewardsAddress,
   VortexRewardsError,
+  type RewardsReport,
 } from "./rewards.js";
 import {
+  buildExpandedEpochView,
+  buildFilteredRewardsView,
+  buildRewardsFacets,
+  describeRewardsFilters,
+  emptyRewardsFilters,
+  formatExpandedEpochMessage,
+  rewardsFiltersActive,
+} from "./rewards-query.js";
+import {
   createRewardsSession,
+  dateCacheFromSession,
+  dateCacheToRecord,
   deleteRewardsSession,
   getRewardsSession,
   reserveRewardsSessionSlot,
+  updateRewardsSession,
   walletsFingerprint,
+  type RewardsFilters,
+  type RewardsSession,
 } from "./rewards-session.js";
 import {
   formatStakesReportWithOptions,
@@ -52,7 +70,7 @@ const HELP = [
   "/removewallet <solana_address> — stop tracking a wallet",
   "/wallets — list wallets you are tracking",
   "/stakes [solana_address] [options] — stake accounts for your wallets (or one address); options: state, validator, sort",
-  "/rewards [solana_address] — lifetime inflation rewards (incl. inactive/closed) with fiat then/now; Show older / Export CSV buttons",
+  "/rewards [solana_address] — lifetime inflation rewards (incl. inactive/closed); Filters, Expand epoch, Show older/newer, Export CSV",
   "/notify [on|off|status] — enable, disable, or check staking notifications",
   "",
   "Privacy: use a private DM for wallet/staking commands. Tracked wallets are stored per Telegram user and are not shown to other users.",
@@ -223,6 +241,123 @@ function isTelegramMessageNotModified(err: unknown): boolean {
 
 /** One in-flight page turn per rewards session (avoids duplicate slow builds). */
 const rewardsPageInflight = new Set<string>();
+
+type PendingRewardsFilterPrompt = {
+  sessionId: string;
+  kind: "date" | "epoch" | "sol";
+  step: "from" | "to";
+  fromRaw?: string;
+};
+
+/** In-memory prompts while setting from/to filter ranges via chat. */
+const pendingRewardsFilterPrompt = new Map<number, PendingRewardsFilterPrompt>();
+
+const EXPAND_EPOCHS_PER_PICKER_PAGE = 12;
+
+async function ensureRewardsFacets(session: RewardsSession): Promise<RewardsSession> {
+  if (session.facets) {
+    return session;
+  }
+  const facets = await buildRewardsFacets(session.detailPath);
+  return (
+    (await updateRewardsSession(session.id, { facets })) ?? {
+      ...session,
+      facets,
+    }
+  );
+}
+
+async function buildReportForSession(
+  session: RewardsSession,
+  pageOffset: number,
+): Promise<{ report: RewardsReport; session: RewardsSession }> {
+  const filters = session.filters ?? emptyRewardsFilters();
+  const dateCache = dateCacheFromSession(session);
+  let epochLamports = session.epochLamports;
+  let totalLamports = session.totalLamports;
+  let stakeAccountCount = session.stakeAccountCount;
+  let filterSummary: string[] | undefined;
+  let lifetimeTotalSol: number | undefined;
+
+  if (rewardsFiltersActive(filters)) {
+    const view = await buildFilteredRewardsView(
+      session.detailPath,
+      filters,
+      dateCache,
+      session.epochLamports[0]?.epoch ?? 0,
+    );
+    epochLamports = view.epochLamports;
+    totalLamports = view.totalLamports;
+    stakeAccountCount = view.stakeAccountCount;
+    filterSummary = describeRewardsFilters(filters);
+    lifetimeTotalSol = session.totalSol;
+  }
+
+  const nextSession =
+    (await updateRewardsSession(session.id, {
+      pageOffset,
+      dateByEpoch: dateCacheToRecord(dateCache),
+    })) ?? { ...session, pageOffset, dateByEpoch: dateCacheToRecord(dateCache) };
+
+  const report = await buildRewardsReportPage(
+    {
+      wallets: session.wallets,
+      rolesUsed: session.rolesUsed,
+      stakeAccountCount,
+      epochLamports,
+      totalLamports,
+    },
+    session.currency,
+    pageOffset,
+    undefined,
+    session.priceNow,
+  );
+  report.filterSummary = filterSummary;
+  report.lifetimeTotalSol = lifetimeTotalSol;
+  return { report, session: nextSession };
+}
+
+function rewardsKeyboardForReport(sessionId: string, report: RewardsReport, filters: RewardsFilters) {
+  return rewardsInlineKeyboard(
+    sessionId,
+    report.pageOffset,
+    report.hasOlder,
+    report.hasNewer,
+    { filtersActive: rewardsFiltersActive(filters) },
+  );
+}
+
+function parseIsoDateInput(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return null;
+  }
+  const t = Date.parse(`${trimmed}T00:00:00Z`);
+  if (!Number.isFinite(t)) {
+    return null;
+  }
+  return trimmed;
+}
+
+function parseEpochInput(raw: string): number | null {
+  const n = Number(raw.trim());
+  if (!Number.isInteger(n) || n < 0) {
+    return null;
+  }
+  return n;
+}
+
+function parseSolInput(raw: string): number | null {
+  const n = Number(raw.trim());
+  if (!Number.isFinite(n) || n < 0) {
+    return null;
+  }
+  return n;
+}
+
+function shortWalletButton(wallet: string): string {
+  return shortRewardsAddress(wallet);
+}
 
 async function solPriceBlock(vsCurrency: string): Promise<string> {
   try {
@@ -561,14 +696,14 @@ export function createBot(token: string): Telegraf {
       });
       reservedSessionId = null;
 
-      await ctx.reply(formatRewardsReport(report), {
+      const sent = await ctx.reply(formatRewardsReport(report), {
         parse_mode: "HTML",
-        reply_markup: rewardsInlineKeyboard(
-          session.id,
-          report.pageOffset,
-          report.hasOlder,
-          report.hasNewer,
-        ),
+        reply_markup: rewardsKeyboardForReport(session.id, report, session.filters),
+      });
+      await updateRewardsSession(session.id, {
+        viewChatId: sent.chat.id,
+        viewMessageId: sent.message_id,
+        pageOffset: 0,
       });
     } catch (err) {
       if (reservedSessionId) {
@@ -589,7 +724,7 @@ export function createBot(token: string): Telegraf {
     }
   });
 
-  // Short opaque callback tokens: rp:{id}:{page} (paginate) / rc:{id} (CSV).
+  // Short opaque callback tokens: rp / rc / rf / rx / re / rw / rv.
   bot.action(/^rp:([A-Za-z0-9_-]+):(\d+)$/, async (ctx) => {
     const userId = requireUserId(ctx);
     if (userId === null) {
@@ -628,29 +763,22 @@ export function createBot(token: string): Telegraf {
 
     try {
       await ctx.answerCbQuery(pageOffset === 0 ? "Showing newest…" : "Loading older epochs…");
-      const report = await buildRewardsReportPage(
-        {
-          wallets: session.wallets,
-          rolesUsed: session.rolesUsed,
-          stakeAccountCount: session.stakeAccountCount,
-          epochLamports: session.epochLamports,
-          totalLamports: session.totalLamports,
-        },
-        session.currency,
-        pageOffset,
-        undefined,
-        session.priceNow,
-      );
+      const { report, session: nextSession } = await buildReportForSession(session, pageOffset);
 
       try {
         await ctx.editMessageText(formatRewardsReport(report), {
           parse_mode: "HTML",
-          reply_markup: rewardsInlineKeyboard(
-            session.id,
-            report.pageOffset,
-            report.hasOlder,
-            report.hasNewer,
+          reply_markup: rewardsKeyboardForReport(
+            nextSession.id,
+            report,
+            nextSession.filters,
           ),
+        });
+        await updateRewardsSession(nextSession.id, {
+          viewChatId: ctx.chat?.id,
+          viewMessageId: ctx.callbackQuery.message && "message_id" in ctx.callbackQuery.message
+            ? ctx.callbackQuery.message.message_id
+            : nextSession.viewMessageId,
         });
       } catch (err) {
         // Page already shows the requested content (duplicate edit). Not a failure.
@@ -731,6 +859,520 @@ export function createBot(token: string): Telegraf {
       } catch {
         await ctx.reply(`Could not export rewards CSV: ${message}`);
       }
+    }
+  });
+
+  bot.action(/^rf:([A-Za-z0-9_-]+)$/, async (ctx) => {
+    const userId = requireUserId(ctx);
+    if (userId === null) {
+      await ctx.answerCbQuery("Could not identify your Telegram user.");
+      return;
+    }
+    if (!isPrivateTelegramChat(ctx.chat?.type)) {
+      await ctx.answerCbQuery("Open a private DM with the bot for rewards filters.", {
+        show_alert: true,
+      });
+      return;
+    }
+    const sessionId = ctx.match[1] ?? "";
+    const session = await getRewardsSession(sessionId);
+    if (!session || session.userId !== userId) {
+      await ctx.answerCbQuery("Rewards session expired. Run /rewards again.");
+      return;
+    }
+    await ctx.answerCbQuery();
+    const active = describeRewardsFilters(session.filters);
+    const escape = (value: string) =>
+      value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    const intro =
+      active.length > 0
+        ? `Active filters:\n${active.map(escape).join("\n")}`
+        : "No filters active.";
+    try {
+      await ctx.editMessageText(
+        [
+          "<b>Rewards filters</b>",
+          intro,
+          "",
+          escape("Date / epoch / SOL use from→to prompts in chat."),
+          escape("Wallet and validator open a picker from this session’s history."),
+        ].join("\n"),
+        {
+          parse_mode: "HTML",
+          reply_markup: rewardsFiltersMenuKeyboard(session.id),
+        },
+      );
+    } catch (err) {
+      if (!isTelegramMessageNotModified(err)) {
+        throw err;
+      }
+    }
+  });
+
+  bot.action(/^rf:([A-Za-z0-9_-]+):([dewscb]|w:\d+|v:\d+)$/, async (ctx) => {
+    const userId = requireUserId(ctx);
+    if (userId === null) {
+      await ctx.answerCbQuery("Could not identify your Telegram user.");
+      return;
+    }
+    if (!isPrivateTelegramChat(ctx.chat?.type)) {
+      await ctx.answerCbQuery("Open a private DM with the bot for rewards filters.", {
+        show_alert: true,
+      });
+      return;
+    }
+
+    const sessionId = ctx.match[1] ?? "";
+    const action = ctx.match[2] ?? "";
+    const session = await getRewardsSession(sessionId);
+    if (!session || session.userId !== userId) {
+      await ctx.answerCbQuery("Rewards session expired. Run /rewards again.");
+      return;
+    }
+
+    if (action === "b") {
+      await ctx.answerCbQuery("Back to rewards");
+      const { report, session: next } = await buildReportForSession(session, session.pageOffset);
+      try {
+        await ctx.editMessageText(formatRewardsReport(report), {
+          parse_mode: "HTML",
+          reply_markup: rewardsKeyboardForReport(next.id, report, next.filters),
+        });
+      } catch (err) {
+        if (!isTelegramMessageNotModified(err)) {
+          throw err;
+        }
+      }
+      return;
+    }
+
+    if (action === "c") {
+      await ctx.answerCbQuery("Filters cleared");
+      const cleared =
+        (await updateRewardsSession(session.id, {
+          filters: emptyRewardsFilters(),
+          pageOffset: 0,
+        })) ?? session;
+      const { report, session: next } = await buildReportForSession(cleared, 0);
+      await ctx.editMessageText(formatRewardsReport(report), {
+        parse_mode: "HTML",
+        reply_markup: rewardsKeyboardForReport(next.id, report, next.filters),
+      });
+      return;
+    }
+
+    if (action === "d" || action === "e" || action === "s") {
+      const kind = action === "d" ? "date" : action === "e" ? "epoch" : "sol";
+      pendingRewardsFilterPrompt.set(userId, { sessionId, kind, step: "from" });
+      await ctx.answerCbQuery("Send the from value in chat");
+      const examples =
+        kind === "date"
+          ? "YYYY-MM-DD (example 2025-01-01). Send - to leave blank."
+          : kind === "epoch"
+            ? "integer epoch (example 900). Send - to leave blank."
+            : "SOL amount (example 0.01). Send - to leave blank.";
+      await ctx.reply(
+        `Filters · ${kind} range\nSend FROM value now.\n${examples}\nOr /cancel to abort.`,
+      );
+      return;
+    }
+
+    if (action.startsWith("w:") || action.startsWith("v:")) {
+      const isWallet = action.startsWith("w:");
+      const page = Number(action.slice(2));
+      const withFacets = await ensureRewardsFacets(session);
+      const items = isWallet
+        ? (withFacets.facets?.wallets ?? []).map((wallet, index) => ({
+            index,
+            text: shortWalletButton(wallet),
+            data: `rw:${sessionId}:${index}`,
+          }))
+        : (withFacets.facets?.validators ?? []).map((validator, index) => ({
+            index,
+            text: validator.label.slice(0, 28),
+            data: `rv:${sessionId}:${index}`,
+          }));
+      if (items.length === 0) {
+        await ctx.answerCbQuery(
+          isWallet ? "No wallets in this session." : "No validators in this session.",
+          { show_alert: true },
+        );
+        return;
+      }
+      const pageSize = 8;
+      const start = Math.max(0, page) * pageSize;
+      const slice = items.slice(start, start + pageSize);
+      const hasMore = start + pageSize < items.length;
+      const rows: Array<Array<{ text: string; callback_data: string }>> = slice.map((item) => [
+        { text: item.text, callback_data: item.data },
+      ]);
+      const nav: Array<{ text: string; callback_data: string }> = [];
+      const prefix = isWallet ? "w" : "v";
+      if (page > 0) {
+        nav.push({
+          text: "Prev",
+          callback_data: `rf:${sessionId}:${prefix}:${page - 1}`,
+        });
+      }
+      if (hasMore) {
+        nav.push({
+          text: "Next",
+          callback_data: `rf:${sessionId}:${prefix}:${page + 1}`,
+        });
+      }
+      if (nav.length > 0) {
+        rows.push(nav);
+      }
+      rows.push([{ text: "Back", callback_data: `rf:${sessionId}` }]);
+      await ctx.answerCbQuery();
+      await ctx.editMessageText(
+        isWallet ? "<b>Filter by wallet</b>" : "<b>Filter by validator</b>",
+        { parse_mode: "HTML", reply_markup: { inline_keyboard: rows } },
+      );
+      return;
+    }
+
+    await ctx.answerCbQuery("Unknown filter action.");
+  });
+
+  bot.action(/^rw:([A-Za-z0-9_-]+):(\d+)$/, async (ctx) => {
+    const userId = requireUserId(ctx);
+    if (userId === null) {
+      await ctx.answerCbQuery("Could not identify your Telegram user.");
+      return;
+    }
+    const sessionId = ctx.match[1] ?? "";
+    const index = Number(ctx.match[2] ?? "-1");
+    let session = await getRewardsSession(sessionId);
+    if (!session || session.userId !== userId) {
+      await ctx.answerCbQuery("Rewards session expired. Run /rewards again.");
+      return;
+    }
+    session = await ensureRewardsFacets(session);
+    const wallet = session.facets?.wallets[index];
+    if (!wallet) {
+      await ctx.answerCbQuery("Wallet not found.", { show_alert: true });
+      return;
+    }
+    const filters = { ...session.filters, wallet };
+    const updated =
+      (await updateRewardsSession(session.id, { filters, pageOffset: 0 })) ?? session;
+    await ctx.answerCbQuery(`Wallet ${shortWalletButton(wallet)}`);
+    const { report, session: next } = await buildReportForSession(updated, 0);
+    await ctx.editMessageText(formatRewardsReport(report), {
+      parse_mode: "HTML",
+      reply_markup: rewardsKeyboardForReport(next.id, report, next.filters),
+    });
+  });
+
+  bot.action(/^rv:([A-Za-z0-9_-]+):(\d+)$/, async (ctx) => {
+    const userId = requireUserId(ctx);
+    if (userId === null) {
+      await ctx.answerCbQuery("Could not identify your Telegram user.");
+      return;
+    }
+    const sessionId = ctx.match[1] ?? "";
+    const index = Number(ctx.match[2] ?? "-1");
+    let session = await getRewardsSession(sessionId);
+    if (!session || session.userId !== userId) {
+      await ctx.answerCbQuery("Rewards session expired. Run /rewards again.");
+      return;
+    }
+    session = await ensureRewardsFacets(session);
+    const validator = session.facets?.validators[index];
+    if (!validator) {
+      await ctx.answerCbQuery("Validator not found.", { show_alert: true });
+      return;
+    }
+    const filters = {
+      ...session.filters,
+      validatorKey: validator.key,
+      validatorLabel: validator.label,
+    };
+    const updated =
+      (await updateRewardsSession(session.id, { filters, pageOffset: 0 })) ?? session;
+    await ctx.answerCbQuery(validator.label.slice(0, 40));
+    const { report, session: next } = await buildReportForSession(updated, 0);
+    await ctx.editMessageText(formatRewardsReport(report), {
+      parse_mode: "HTML",
+      reply_markup: rewardsKeyboardForReport(next.id, report, next.filters),
+    });
+  });
+
+  bot.action(/^rx:([A-Za-z0-9_-]+):(\d+)$/, async (ctx) => {
+    const userId = requireUserId(ctx);
+    if (userId === null) {
+      await ctx.answerCbQuery("Could not identify your Telegram user.");
+      return;
+    }
+    if (!isPrivateTelegramChat(ctx.chat?.type)) {
+      await ctx.answerCbQuery("Open a private DM with the bot to expand epochs.", {
+        show_alert: true,
+      });
+      return;
+    }
+    const sessionId = ctx.match[1] ?? "";
+    const pickerPage = Number(ctx.match[2] ?? "0");
+    const session = await getRewardsSession(sessionId);
+    if (!session || session.userId !== userId) {
+      await ctx.answerCbQuery("Rewards session expired. Run /rewards again.");
+      return;
+    }
+
+    const filters = session.filters ?? emptyRewardsFilters();
+    const dateCache = dateCacheFromSession(session);
+    let epochLamports = session.epochLamports;
+    if (rewardsFiltersActive(filters)) {
+      const view = await buildFilteredRewardsView(
+        session.detailPath,
+        filters,
+        dateCache,
+        session.epochLamports[0]?.epoch ?? 0,
+      );
+      epochLamports = view.epochLamports;
+      await updateRewardsSession(session.id, { dateByEpoch: dateCacheToRecord(dateCache) });
+    }
+
+    const start = Math.max(0, pickerPage) * EXPAND_EPOCHS_PER_PICKER_PAGE;
+    const epochs = epochLamports
+      .slice(start, start + EXPAND_EPOCHS_PER_PICKER_PAGE)
+      .map((row) => row.epoch);
+    const hasMore = start + EXPAND_EPOCHS_PER_PICKER_PAGE < epochLamports.length;
+    if (epochs.length === 0) {
+      await ctx.answerCbQuery("No epochs to expand.", { show_alert: true });
+      return;
+    }
+    await ctx.answerCbQuery();
+    await ctx.editMessageText(
+      [
+        "<b>Expand epoch</b>",
+        "Pick an epoch from the current filtered history (newest first).",
+        "Shows validator, truncated wallet, and stake accounts for that epoch.",
+      ].join("\n"),
+      {
+        parse_mode: "HTML",
+        reply_markup: rewardsExpandEpochKeyboard(session.id, epochs, pickerPage, hasMore),
+      },
+    );
+  });
+
+  bot.action(/^re:([A-Za-z0-9_-]+):(\d+)$/, async (ctx) => {
+    const userId = requireUserId(ctx);
+    if (userId === null) {
+      await ctx.answerCbQuery("Could not identify your Telegram user.");
+      return;
+    }
+    if (!isPrivateTelegramChat(ctx.chat?.type)) {
+      await ctx.answerCbQuery("Open a private DM with the bot to expand epochs.", {
+        show_alert: true,
+      });
+      return;
+    }
+    const sessionId = ctx.match[1] ?? "";
+    const epoch = Number(ctx.match[2] ?? "-1");
+    const session = await getRewardsSession(sessionId);
+    if (!session || session.userId !== userId || !Number.isInteger(epoch) || epoch < 0) {
+      await ctx.answerCbQuery("Rewards session expired. Run /rewards again.");
+      return;
+    }
+
+    await ctx.answerCbQuery(`Expanding epoch ${epoch}…`);
+    const filters = session.filters ?? emptyRewardsFilters();
+    const dateCache = dateCacheFromSession(session);
+    const view = await buildExpandedEpochView(
+      session.detailPath,
+      epoch,
+      filters,
+      dateCache,
+      session.epochLamports[0]?.epoch ?? epoch,
+    );
+    await updateRewardsSession(session.id, { dateByEpoch: dateCacheToRecord(dateCache) });
+    if (!view) {
+      await ctx.reply(`No stake rewards for epoch ${epoch} with the current filters.`);
+      return;
+    }
+    await ctx.reply(formatExpandedEpochMessage(view, session.currency, session.priceNow), {
+      parse_mode: "HTML",
+      reply_markup: {
+        inline_keyboard: [[{ text: "Dismiss", callback_data: `rd:${sessionId}` }]],
+      },
+    });
+  });
+
+  bot.action(/^rd:([A-Za-z0-9_-]+)$/, async (ctx) => {
+    await ctx.answerCbQuery("Done");
+    try {
+      await ctx.deleteMessage();
+    } catch {
+      // ignore if Telegram won't delete
+    }
+  });
+
+  bot.command("cancel", async (ctx) => {
+    const userId = requireUserId(ctx);
+    if (userId === null) {
+      return;
+    }
+    if (pendingRewardsFilterPrompt.has(userId)) {
+      pendingRewardsFilterPrompt.delete(userId);
+      await ctx.reply("Cancelled the filter prompt.");
+      return;
+    }
+    await ctx.reply("Nothing to cancel.");
+  });
+
+  bot.on("text", async (ctx, nextMiddleware) => {
+    const userId = requireUserId(ctx);
+    if (userId === null) {
+      return nextMiddleware();
+    }
+    const pending = pendingRewardsFilterPrompt.get(userId);
+    if (!pending) {
+      return nextMiddleware();
+    }
+    if (!isPrivateTelegramChat(ctx.chat?.type)) {
+      pendingRewardsFilterPrompt.delete(userId);
+      return nextMiddleware();
+    }
+
+    const text = ctx.message.text.trim();
+    if (text.startsWith("/")) {
+      return nextMiddleware();
+    }
+
+    const session = await getRewardsSession(pending.sessionId);
+    if (!session || session.userId !== userId) {
+      pendingRewardsFilterPrompt.delete(userId);
+      await ctx.reply("Rewards session expired. Run /rewards again.");
+      return;
+    }
+
+    const clearToken = text === "-" || text.toLowerCase() === "clear" || text.toLowerCase() === "none";
+
+    if (pending.step === "from") {
+      if (!clearToken) {
+        if (pending.kind === "date" && !parseIsoDateInput(text)) {
+          await ctx.reply("Send FROM as YYYY-MM-DD, or - to leave blank.");
+          return;
+        }
+        if (pending.kind === "epoch" && parseEpochInput(text) === null) {
+          await ctx.reply("Send FROM as a non-negative epoch integer, or - to leave blank.");
+          return;
+        }
+        if (pending.kind === "sol" && parseSolInput(text) === null) {
+          await ctx.reply("Send FROM as a non-negative SOL number, or - to leave blank.");
+          return;
+        }
+      }
+      pendingRewardsFilterPrompt.set(userId, {
+        ...pending,
+        step: "to",
+        fromRaw: clearToken ? undefined : text,
+      });
+      await ctx.reply(
+        `Got FROM. Now send TO value for ${pending.kind} (or - to leave blank). /cancel to abort.`,
+      );
+      return;
+    }
+
+    // step === "to"
+    if (!clearToken) {
+      if (pending.kind === "date" && !parseIsoDateInput(text)) {
+        await ctx.reply("Send TO as YYYY-MM-DD, or - to leave blank.");
+        return;
+      }
+      if (pending.kind === "epoch" && parseEpochInput(text) === null) {
+        await ctx.reply("Send TO as a non-negative epoch integer, or - to leave blank.");
+        return;
+      }
+      if (pending.kind === "sol" && parseSolInput(text) === null) {
+        await ctx.reply("Send TO as a non-negative SOL number, or - to leave blank.");
+        return;
+      }
+    }
+
+    const filters: RewardsFilters = { ...session.filters };
+    if (pending.kind === "date") {
+      filters.dateFrom = pending.fromRaw ? parseIsoDateInput(pending.fromRaw) ?? undefined : undefined;
+      filters.dateTo = clearToken ? undefined : parseIsoDateInput(text) ?? undefined;
+    } else if (pending.kind === "epoch") {
+      filters.epochFrom =
+        pending.fromRaw !== undefined ? parseEpochInput(pending.fromRaw) ?? undefined : undefined;
+      filters.epochTo = clearToken ? undefined : parseEpochInput(text) ?? undefined;
+    } else {
+      filters.solFrom =
+        pending.fromRaw !== undefined ? parseSolInput(pending.fromRaw) ?? undefined : undefined;
+      filters.solTo = clearToken ? undefined : parseSolInput(text) ?? undefined;
+    }
+
+    if (
+      filters.dateFrom &&
+      filters.dateTo &&
+      filters.dateFrom > filters.dateTo
+    ) {
+      await ctx.reply("FROM date must be on or before TO date.");
+      return;
+    }
+    if (
+      filters.epochFrom !== undefined &&
+      filters.epochTo !== undefined &&
+      filters.epochFrom > filters.epochTo
+    ) {
+      await ctx.reply("FROM epoch must be ≤ TO epoch.");
+      return;
+    }
+    if (
+      filters.solFrom !== undefined &&
+      filters.solTo !== undefined &&
+      filters.solFrom > filters.solTo
+    ) {
+      await ctx.reply("FROM SOL must be ≤ TO SOL.");
+      return;
+    }
+
+    pendingRewardsFilterPrompt.delete(userId);
+    const updated =
+      (await updateRewardsSession(session.id, { filters, pageOffset: 0 })) ?? session;
+    const { report, session: nextSession } = await buildReportForSession(updated, 0);
+    await ctx.reply(`Applied ${pending.kind} filter.`);
+
+    if (nextSession.viewChatId && nextSession.viewMessageId) {
+      try {
+        await ctx.telegram.editMessageText(
+          nextSession.viewChatId,
+          nextSession.viewMessageId,
+          undefined,
+          formatRewardsReport(report),
+          {
+            parse_mode: "HTML",
+            reply_markup: rewardsKeyboardForReport(
+              nextSession.id,
+              report,
+              nextSession.filters,
+            ),
+          },
+        );
+      } catch (err) {
+        if (!isTelegramMessageNotModified(err)) {
+          await ctx.reply(formatRewardsReport(report), {
+            parse_mode: "HTML",
+            reply_markup: rewardsKeyboardForReport(
+              nextSession.id,
+              report,
+              nextSession.filters,
+            ),
+          });
+        }
+      }
+    } else {
+      await ctx.reply(formatRewardsReport(report), {
+        parse_mode: "HTML",
+        reply_markup: rewardsKeyboardForReport(
+          nextSession.id,
+          report,
+          nextSession.filters,
+        ),
+      });
     }
   });
 

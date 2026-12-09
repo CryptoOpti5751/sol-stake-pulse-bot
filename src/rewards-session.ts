@@ -17,6 +17,25 @@ export type RewardsSessionEpoch = {
   lamports: number;
 };
 
+/** Active filters for the statement view (all optional). */
+export type RewardsFilters = {
+  dateFrom?: string;
+  dateTo?: string;
+  epochFrom?: number;
+  epochTo?: number;
+  solFrom?: number;
+  solTo?: number;
+  wallet?: string;
+  /** Facet key from rewards-query (`n:name` or `v:voteKey`). */
+  validatorKey?: string;
+  validatorLabel?: string;
+};
+
+export type RewardsSessionFacets = {
+  wallets: string[];
+  validators: Array<{ key: string; label: string }>;
+};
+
 export type RewardsSession = {
   id: string;
   userId: number;
@@ -25,15 +44,23 @@ export type RewardsSession = {
   currency: string;
   rolesUsed: RewardsSessionRole[];
   stakeAccountCount: number;
-  /** Newest-first epoch aggregates for paging. */
+  /** Newest-first unfiltered epoch aggregates. */
   epochLamports: RewardsSessionEpoch[];
   totalLamports: number;
   totalSol: number;
   totalFiatNow: number;
   priceNow: number;
-  /** JSONL of normalized Vortex detail rows for CSV export. */
+  /** JSONL of normalized Vortex detail rows for CSV / filters / expand. */
   detailPath: string;
   detailRowCount: number;
+  filters: RewardsFilters;
+  pageOffset: number;
+  facets?: RewardsSessionFacets;
+  /** Cached YYYY-MM-DD by epoch (string keys in JSON). */
+  dateByEpoch?: Record<string, string>;
+  /** Telegram message that shows the statement (for edits after filter prompts). */
+  viewChatId?: number;
+  viewMessageId?: number;
 };
 
 type SessionStore = Record<string, RewardsSession>;
@@ -50,6 +77,15 @@ async function ensureDirs(): Promise<void> {
   }
 }
 
+function normalizeSession(raw: RewardsSession): RewardsSession {
+  return {
+    ...raw,
+    filters: raw.filters ?? {},
+    pageOffset: Number.isInteger(raw.pageOffset) && raw.pageOffset >= 0 ? raw.pageOffset : 0,
+    dateByEpoch: raw.dateByEpoch ?? {},
+  };
+}
+
 async function readStore(): Promise<SessionStore> {
   await ensureDirs();
   const raw = await fs.readFile(STORE_PATH, "utf8");
@@ -60,7 +96,11 @@ async function readStore(): Promise<SessionStore> {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error("Rewards session store is corrupt; expected a JSON object");
   }
-  return parsed as SessionStore;
+  const store: SessionStore = {};
+  for (const [id, value] of Object.entries(parsed as Record<string, RewardsSession>)) {
+    store[id] = normalizeSession(value);
+  }
+  return store;
 }
 
 async function writeStore(store: SessionStore): Promise<void> {
@@ -142,7 +182,6 @@ export async function reserveRewardsSessionSlot(): Promise<{
     while (store[id]) {
       id = newSessionId();
     }
-    // Write a placeholder so a concurrent reserve cannot reuse this id.
     store[id] = {
       id,
       userId: 0,
@@ -158,6 +197,9 @@ export async function reserveRewardsSessionSlot(): Promise<{
       priceNow: 0,
       detailPath: rewardsDetailPathFor(id),
       detailRowCount: 0,
+      filters: {},
+      pageOffset: 0,
+      dateByEpoch: {},
     };
     await writeStore(store);
     return { id, detailPath: store[id]!.detailPath };
@@ -168,11 +210,13 @@ const DEFAULT_PLACEHOLDER_CURRENCY = "usd";
 
 /**
  * Persist a rewards browsing/export session. Opaque `id` is used in Telegram
- * callback_data (`rp:{id}:{page}`, `rc:{id}`).
+ * callback_data (`rp:{id}:{page}`, `rc:{id}`, `rf:…`, `rx:…`, `re:…`).
  */
 export async function createRewardsSession(
-  input: Omit<RewardsSession, "createdAt"> & {
+  input: Omit<RewardsSession, "createdAt" | "filters" | "pageOffset" | "facets" | "dateByEpoch"> & {
     id: string;
+    filters?: RewardsFilters;
+    pageOffset?: number;
   },
 ): Promise<RewardsSession> {
   return withStoreLock(async () => {
@@ -199,6 +243,9 @@ export async function createRewardsSession(
       priceNow: input.priceNow,
       detailPath,
       detailRowCount: input.detailRowCount,
+      filters: { ...(input.filters ?? {}) },
+      pageOffset: input.pageOffset ?? 0,
+      dateByEpoch: {},
     };
 
     store[id] = session;
@@ -220,7 +267,6 @@ export async function getRewardsSession(id: string): Promise<RewardsSession | nu
       await writeStore(store);
       return null;
     }
-    // Incomplete reserve placeholders are not usable for callbacks.
     if (!session.userId || session.userId <= 0 || session.wallets.length === 0) {
       return null;
     }
@@ -230,11 +276,50 @@ export async function getRewardsSession(id: string): Promise<RewardsSession | nu
       await writeStore(store);
       return null;
     }
-    // Touch so active browsing keeps the session alive.
     session.createdAt = now;
-    store[trimmed] = session;
+    store[trimmed] = normalizeSession(session);
     await writeStore(store);
-    return session;
+    return store[trimmed]!;
+  });
+}
+
+export async function updateRewardsSession(
+  id: string,
+  patch: Partial<
+    Pick<
+      RewardsSession,
+      | "filters"
+      | "pageOffset"
+      | "facets"
+      | "dateByEpoch"
+      | "createdAt"
+      | "viewChatId"
+      | "viewMessageId"
+    >
+  >,
+): Promise<RewardsSession | null> {
+  const trimmed = id.trim();
+  if (!trimmed) {
+    return null;
+  }
+  return withStoreLock(async () => {
+    const now = Date.now();
+    const store = await purgeExpired(await readStore(), now);
+    const session = store[trimmed];
+    if (!session || !session.userId || session.userId <= 0 || session.wallets.length === 0) {
+      return null;
+    }
+    const next = normalizeSession({
+      ...session,
+      ...patch,
+      filters: patch.filters ? { ...patch.filters } : session.filters,
+      dateByEpoch: patch.dateByEpoch ? { ...patch.dateByEpoch } : session.dateByEpoch,
+      facets: patch.facets ? structuredClone(patch.facets) : session.facets,
+      createdAt: now,
+    });
+    store[trimmed] = next;
+    await writeStore(store);
+    return next;
   });
 }
 
@@ -260,4 +345,23 @@ export async function deleteRewardsSession(id: string): Promise<void> {
 export function walletsFingerprint(wallets: string[]): string {
   const joined = [...wallets].map((w) => w.trim()).filter(Boolean).sort().join(",");
   return createHash("sha256").update(joined).digest("hex").slice(0, 8);
+}
+
+export function dateCacheFromSession(session: RewardsSession): Map<number, string> {
+  const map = new Map<number, string>();
+  for (const [key, value] of Object.entries(session.dateByEpoch ?? {})) {
+    const epoch = Number(key);
+    if (Number.isInteger(epoch) && typeof value === "string" && value) {
+      map.set(epoch, value);
+    }
+  }
+  return map;
+}
+
+export function dateCacheToRecord(cache: Map<number, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [epoch, dateIso] of cache) {
+    out[String(epoch)] = dateIso;
+  }
+  return out;
 }
