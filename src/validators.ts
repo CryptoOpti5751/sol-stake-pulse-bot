@@ -1,6 +1,7 @@
 /**
  * Vortex validator directory helpers (display names by vote account).
- * Free public API — credit Vortex (vx.tools) in docs/attribution.
+ * Free public API. Rewards surfaces that use Vortex credit it as
+ * "Rewards data by Vortex" (see `attribution.ts`).
  */
 
 const VORTEX_BASE = "https://api.vx.tools";

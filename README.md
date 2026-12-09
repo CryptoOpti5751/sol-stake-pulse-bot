@@ -123,7 +123,11 @@ Wallet state is stored in `data/wallets.json` (gitignored), keyed by Telegram us
 - **Base URL:** `https://pro-api.coingecko.com/api/v3`
 - **Auth:** header `x-cg-pro-api-key` (from `COINGECKO_API_KEY` in `.env`)
 
-Wherever a price is shown, the bot attributes: **Data by CoinGecko API**. Guide: https://brand.coingecko.com/resources/attribution-guide
+## Attribution
+
+Wherever a CoinGecko price is shown (`/start`, `/price`, `/currency`, `/rewards`, reward notifications), the bot attributes: **[Price data by CoinGecko](https://www.coingecko.com/)** (Telegram HTML hyperlink). Guide: https://brand.coingecko.com/resources/attribution-guide
+
+Wherever Vortex rewards history is shown (`/rewards`), the bot also attributes: **Rewards data by Vortex**.
 
 ## How Solana is used
 
@@ -151,6 +155,7 @@ src/
   notifications.ts  # notify prefs, last-seen state, background poller
   validators.ts     # Vortex validator directory names (vote → display name)
   coingecko.ts      # Pro SOL fiat helpers (current + historical + supported list)
+  attribution.ts    # CoinGecko + Vortex user-facing attribution helpers
   config.ts         # env loading
 env.example
 ```

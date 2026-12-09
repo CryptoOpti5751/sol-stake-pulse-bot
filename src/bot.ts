@@ -1,5 +1,6 @@
 import { createReadStream } from "node:fs";
 import { Telegraf } from "telegraf";
+import { formatCoinGeckoAttributionHtml } from "./attribution.js";
 import {
   formatSolFiatLine,
   getSolFiatPrice,
@@ -234,6 +235,7 @@ async function solPriceBlock(vsCurrency: string): Promise<string> {
   }
 }
 
+/** Currency list with CoinGecko attribution. Send with `parse_mode: "HTML"`. */
 function formatCurrencyList(codes: string[]): string {
   const upper = codes.map((c) => c.toUpperCase());
   const chunkSize = 12;
@@ -245,8 +247,8 @@ function formatCurrencyList(codes: string[]): string {
     `Supported vs currencies (${codes.length}) from CoinGecko Pro:`,
     ...rows,
     "",
-    "Set one with /currency <code> (e.g. /currency eur).",
-    "Data by CoinGecko API",
+    "Set one with /currency &lt;code&gt; (e.g. /currency eur).",
+    formatCoinGeckoAttributionHtml(),
   ].join("\n");
 }
 
@@ -272,13 +274,14 @@ export function createBot(token: string): Telegraf {
         "",
         priceBlock,
       ].join("\n"),
+      { parse_mode: "HTML" },
     );
   });
 
   bot.command("price", async (ctx) => {
     const userId = requireUserId(ctx);
     const currency = userId === null ? DEFAULT_FIAT : await getUserCurrency(userId);
-    await ctx.reply(await solPriceBlock(currency));
+    await ctx.reply(await solPriceBlock(currency), { parse_mode: "HTML" });
   });
 
   bot.command("currency", async (ctx) => {
@@ -311,7 +314,7 @@ export function createBot(token: string): Telegraf {
     if (arg === "list" || arg === "ls") {
       try {
         const codes = await getSupportedVsCurrencies();
-        await ctx.reply(formatCurrencyList(codes));
+        await ctx.reply(formatCurrencyList(codes), { parse_mode: "HTML" });
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         console.error("CoinGecko supported_vs_currencies failed:", message);
@@ -348,6 +351,7 @@ export function createBot(token: string): Telegraf {
           "",
           priceBlock,
         ].join("\n"),
+        { parse_mode: "HTML" },
       );
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -711,7 +715,7 @@ export function createBot(token: string): Telegraf {
           filename: csv.filename,
         },
         {
-          caption: `Lifetime rewards CSV · ${csv.rowCount.toLocaleString("en-US")} rows · ${session.detailRowCount.toLocaleString("en-US")} Vortex rows cached`,
+          caption: `Lifetime rewards CSV · ${csv.rowCount.toLocaleString("en-US")} rows · ${session.detailRowCount.toLocaleString("en-US")} Vortex rows cached · Rewards data by Vortex`,
         },
       );
     } catch (err) {

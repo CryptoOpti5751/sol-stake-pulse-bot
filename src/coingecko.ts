@@ -1,4 +1,5 @@
 import Coingecko from "@coingecko/coingecko-typescript";
+import { formatCoinGeckoAttributionHtml } from "./attribution.js";
 import { config } from "./config.js";
 import { DEFAULT_FIAT } from "./currency.js";
 
@@ -126,17 +127,28 @@ export function formatFiatAmount(amount: number, currency: string): string {
   }
 }
 
+/**
+ * Format a current SOL quote for Telegram. Includes CoinGecko attribution
+ * with a hyperlink — send with `parse_mode: "HTML"`.
+ */
 export function formatSolFiatLine(price: SolFiatPrice): string {
-  const formatted = formatFiatAmount(price.price, price.currency);
-  const pair = `SOL/${price.currency.toUpperCase()}`;
+  const formatted = escapeHtml(formatFiatAmount(price.price, price.currency));
+  const pair = escapeHtml(`SOL/${price.currency.toUpperCase()}`);
 
   let line = `${pair}: ${formatted}`;
   if (price.change24hPct !== null) {
     const sign = price.change24hPct >= 0 ? "+" : "";
-    line += ` (${sign}${price.change24hPct.toFixed(2)}% 24h)`;
+    line += escapeHtml(` (${sign}${price.change24hPct.toFixed(2)}% 24h)`);
   }
-  line += "\nData by CoinGecko API";
+  line += `\n${formatCoinGeckoAttributionHtml()}`;
   return line;
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
 }
 
 export function formatSolUsdLine(price: SolFiatPrice): string {
