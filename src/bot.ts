@@ -192,6 +192,20 @@ function requireUserId(ctx: { from?: { id: number } }): number | null {
   return ctx.from?.id ?? null;
 }
 
+/**
+ * Telegram returns 400 "message is not modified" when editMessageText is called
+ * with the same text + reply_markup already on the message. That is benign for
+ * rewards paging (duplicate callback, or a second click while the first edit
+ * already landed) — the page the user wanted is already showing.
+ */
+function isTelegramMessageNotModified(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return message.toLowerCase().includes("message is not modified");
+}
+
+/** One in-flight page turn per rewards session (avoids duplicate slow builds). */
+const rewardsPageInflight = new Set<string>();
+
 async function solPriceBlock(vsCurrency: string): Promise<string> {
   try {
     const price = await getSolFiatPrice(vsCurrency);
@@ -551,6 +565,16 @@ export function createBot(token: string): Telegraf {
       return;
     }
 
+    // Answering the callback immediately stops Telegram’s loading spinner and
+    // re-enables the button — while we still fetch epoch dates / fiat. Guard
+    // against a second click (or duplicate delivery) building the same page.
+    const inflightKey = `rp:${sessionId}`;
+    if (rewardsPageInflight.has(inflightKey)) {
+      await ctx.answerCbQuery("Still loading that page…");
+      return;
+    }
+    rewardsPageInflight.add(inflightKey);
+
     try {
       await ctx.answerCbQuery(pageOffset === 0 ? "Showing newest…" : "Loading older epochs…");
       const report = await buildRewardsReportPage(
@@ -567,16 +591,27 @@ export function createBot(token: string): Telegraf {
         session.priceNow,
       );
 
-      await ctx.editMessageText(formatRewardsReport(report), {
-        parse_mode: "HTML",
-        reply_markup: rewardsInlineKeyboard(
-          session.id,
-          report.pageOffset,
-          report.hasOlder,
-          report.hasNewer,
-        ),
-      });
+      try {
+        await ctx.editMessageText(formatRewardsReport(report), {
+          parse_mode: "HTML",
+          reply_markup: rewardsInlineKeyboard(
+            session.id,
+            report.pageOffset,
+            report.hasOlder,
+            report.hasNewer,
+          ),
+        });
+      } catch (err) {
+        // Page already shows the requested content (duplicate edit). Not a failure.
+        if (isTelegramMessageNotModified(err)) {
+          return;
+        }
+        throw err;
+      }
     } catch (err) {
+      if (isTelegramMessageNotModified(err)) {
+        return;
+      }
       const message =
         err instanceof VortexRewardsError
           ? err.message
@@ -590,6 +625,8 @@ export function createBot(token: string): Telegraf {
         // already answered
       }
       await ctx.reply(`Could not load rewards page: ${message}`);
+    } finally {
+      rewardsPageInflight.delete(inflightKey);
     }
   });
 
