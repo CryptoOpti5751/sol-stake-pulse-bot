@@ -57,7 +57,7 @@ import {
   type WalletStakeSummary,
 } from "./stakes.js";
 import { isPrivateTelegramChat, PRIVATE_CHAT_REQUIRED } from "./privacy.js";
-import { resolveValidatorQuery } from "./validators.js";
+import { lookupValidatorNames, resolveValidatorQuery } from "./validators.js";
 import { addWallet, isValidSolanaAddress, listWallets, removeWallet } from "./wallets.js";
 
 /** In-chat command list shown by `/help` and `/start`. */
@@ -673,9 +673,16 @@ export function createBot(token: string): Telegraf {
         };
       }
 
+      const voteKeys = summaries.flatMap((summary) =>
+        summary.accounts
+          .map((account) => account.voter)
+          .filter((voter): voter is string => Boolean(voter)),
+      );
+      const validatorNames = await lookupValidatorNames(voteKeys);
+
       const report = reportOptions
-        ? formatStakesReportWithOptions(summaries, reportOptions)
-        : formatStakesReport(summaries);
+        ? formatStakesReportWithOptions(summaries, reportOptions, validatorNames)
+        : formatStakesReport(summaries, validatorNames);
       await ctx.reply(report);
     } catch (err) {
       const message =

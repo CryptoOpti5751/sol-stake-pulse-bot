@@ -294,6 +294,11 @@ function shortAddress(address: string): string {
   return `${address.slice(0, 4)}…${address.slice(-4)}`;
 }
 
+/** Vote pubkey → Vortex display name (null when unnamed / unknown). */
+export type ValidatorNameMap = ReadonlyMap<string, string | null>;
+
+const STAKE_ACCOUNT_ROW_LIMIT = 12;
+
 const STATE_ORDER: StakeActivationState[] = [
   "active",
   "activating",
@@ -301,7 +306,44 @@ const STATE_ORDER: StakeActivationState[] = [
   "inactive",
 ];
 
-export function formatWalletStakeSummary(summary: WalletStakeSummary): string {
+/** Inline validator cell: `Name (AbCd…wXyZ)` when named, else short vote address. */
+export function formatStakeValidatorLabel(
+  voter: string | null,
+  names?: ValidatorNameMap,
+): string {
+  if (!voter) {
+    return "none";
+  }
+  const short = shortAddress(voter);
+  const name = names?.get(voter)?.trim();
+  if (name) {
+    return `${name} (${short})`;
+  }
+  return short;
+}
+
+function reportShowsVortexNames(
+  summaries: readonly WalletStakeSummary[],
+  names: ValidatorNameMap | undefined,
+): boolean {
+  if (!names || names.size === 0) {
+    return false;
+  }
+  for (const summary of summaries) {
+    for (const account of summary.accounts.slice(0, STAKE_ACCOUNT_ROW_LIMIT)) {
+      const name = account.voter ? names.get(account.voter)?.trim() : "";
+      if (name) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function formatWalletStakeSummary(
+  summary: WalletStakeSummary,
+  names?: ValidatorNameMap,
+): string {
   const lines = [
     `Wallet ${shortAddress(summary.wallet)}`,
     `Accounts: ${summary.accounts.length} · Total: ${formatSolAmount(summary.totalSol)} SOL`,
@@ -322,28 +364,38 @@ export function formatWalletStakeSummary(summary: WalletStakeSummary): string {
     );
   }
 
+  lines.push(...formatWalletStakeAccounts(summary, names));
+
   return lines.join("\n");
 }
 
-export function formatStakesReport(summaries: WalletStakeSummary[]): string {
+export function formatStakesReport(
+  summaries: WalletStakeSummary[],
+  names?: ValidatorNameMap,
+): string {
   if (summaries.length === 0) {
     return "No wallets to summarize.";
   }
 
-  const blocks = summaries.map(formatWalletStakeSummary);
+  const blocks = summaries.map((summary) => formatWalletStakeSummary(summary, names));
+  let body: string;
   if (summaries.length === 1) {
-    return blocks[0]!;
+    body = blocks[0]!;
+  } else {
+    const totalAccounts = summaries.reduce((n, s) => n + s.accounts.length, 0);
+    const totalSol = summaries.reduce((n, s) => n + s.totalSol, 0);
+    const header = [
+      `Stake summary (${summaries.length} wallets)`,
+      `All accounts: ${totalAccounts} · All SOL: ${formatSolAmount(totalSol)}`,
+      "",
+    ].join("\n");
+    body = header + blocks.join("\n\n");
   }
 
-  const totalAccounts = summaries.reduce((n, s) => n + s.accounts.length, 0);
-  const totalSol = summaries.reduce((n, s) => n + s.totalSol, 0);
-  const header = [
-    `Stake summary (${summaries.length} wallets)`,
-    `All accounts: ${totalAccounts} · All SOL: ${formatSolAmount(totalSol)}`,
-    "",
-  ].join("\n");
-
-  return header + blocks.join("\n\n");
+  if (reportShowsVortexNames(summaries, names)) {
+    return `${body}\n\n${formatVortexAttribution()}`;
+  }
+  return body;
 }
 
 function accountMatchesValidatorFilter(
@@ -445,18 +497,20 @@ function describeReportOptions(options: StakesReportOptions): string {
   return `Filters: ${pieces.join(" · ")}`;
 }
 
-function formatWalletStakeAccounts(summary: WalletStakeSummary): string[] {
+function formatWalletStakeAccounts(
+  summary: WalletStakeSummary,
+  names?: ValidatorNameMap,
+): string[] {
   const lines: string[] = [];
-  const maxRows = 12;
-  const rows = summary.accounts.slice(0, maxRows);
+  const rows = summary.accounts.slice(0, STAKE_ACCOUNT_ROW_LIMIT);
   for (const account of rows) {
-    const validator = account.voter ? shortAddress(account.voter) : "none";
+    const validator = formatStakeValidatorLabel(account.voter, names);
     lines.push(
       `  - ${formatSolAmount(account.sol)} SOL · ${account.state} · validator ${validator} · ${shortAddress(account.pubkey)}`,
     );
   }
-  if (summary.accounts.length > maxRows) {
-    lines.push(`  … ${summary.accounts.length - maxRows} more matching account(s).`);
+  if (summary.accounts.length > STAKE_ACCOUNT_ROW_LIMIT) {
+    lines.push(`  … ${summary.accounts.length - STAKE_ACCOUNT_ROW_LIMIT} more account(s).`);
   }
   return lines;
 }
@@ -464,6 +518,7 @@ function formatWalletStakeAccounts(summary: WalletStakeSummary): string[] {
 export function formatStakesReportWithOptions(
   summaries: WalletStakeSummary[],
   options: StakesReportOptions,
+  names?: ValidatorNameMap,
 ): string {
   const filteredSummaries = summaries.map((summary) => applyStakesReportOptions(summary, options));
   const walletBlocks: string[] = [];
@@ -476,7 +531,7 @@ export function formatStakesReportWithOptions(
     if (summary.accounts.length === 0) {
       block.push("No stake accounts match this filter.");
     } else {
-      block.push(...formatWalletStakeAccounts(summary));
+      block.push(...formatWalletStakeAccounts(summary, names));
     }
     walletBlocks.push(block.join("\n"));
   }
@@ -493,7 +548,10 @@ export function formatStakesReportWithOptions(
   }
 
   const body = `${headerLines.join("\n")}\n\n${walletBlocks.join("\n\n")}`;
-  if (options.validatorQuery && options.validatorMatchUsedVortex) {
+  const creditVortex =
+    (Boolean(options.validatorQuery) && Boolean(options.validatorMatchUsedVortex)) ||
+    reportShowsVortexNames(filteredSummaries, names);
+  if (creditVortex) {
     return `${body}\n\n${formatVortexAttribution()}`;
   }
   return body;

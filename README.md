@@ -86,7 +86,7 @@ Do not share seed phrases. Each Telegram account has its own wallet list.
 | `/addwallet <solana_address>` | Validate base58 pubkey and store for this Telegram user |
 | `/removewallet <solana_address>` | Remove a tracked wallet for this Telegram user |
 | `/wallets` | List wallets tracked for this Telegram user |
-| `/stakes [solana_address] [options]` | Discover stake accounts for tracked wallets, or one address. Options: `state:<...>`, `validator:<text>` (Vortex display name or vote-address substring; vote-only fallback if Vortex is down), `sort:<highest\|lowest\|validator\|validator_desc>`. `/stakes help` prints the full guide |
+| `/stakes [solana_address] [options]` | Discover stake accounts for tracked wallets, or one address; lists account rows with Vortex display names when known. Options: `state:<...>`, `validator:<text>` (name or vote-address substring; vote-only fallback if Vortex is down), `sort:<highest\|lowest\|validator\|validator_desc>`. `/stakes help` prints the full guide |
 | `/rewards [solana_address]` | Lifetime inflation rewards (incl. inactive/closed stake accounts) with SOL + fiat then/now; **Filters**, **Expand epoch**, **Show older/newer**, **Export CSV** |
 | `/notify [on\|off\|status]` | Enable, disable, or show staking notification status |
 | `/help` | Short command list (also registered in Telegram’s `/` menu via `setMyCommands`) |
@@ -94,7 +94,7 @@ Do not share seed phrases. Each Telegram account has its own wallet list.
 
 Wallet state is stored in `data/wallets.json` (gitignored), keyed by Telegram user id. Notification prefs and last-seen stake/reward state live in `data/notifications.json`. Fiat preference lives in `data/currency.json`. Rewards paging/CSV sessions live in `data/rewards-sessions.json` with detail caches in `data/rewards-cache/` (same directory; default USD when unset).
 
-`/stakes` queries `SOLANA_RPC_URL` with `@solana/web3.js`, aggregates account counts and SOL balances per wallet by state (`active`, `activating`, `deactivating`, `inactive`), and returns a clear error if the RPC call fails.
+`/stakes` queries `SOLANA_RPC_URL` with `@solana/web3.js`, aggregates account counts and SOL balances per wallet by state (`active`, `activating`, `deactivating`, `inactive`), lists up to 12 account rows per wallet with Vortex validator display names when known (`Name (shortVote)`), and returns a clear error if the RPC call fails.
 
 ### `/stakes` filter + sort examples
 
@@ -132,12 +132,12 @@ Wallet state is stored in `data/wallets.json` (gitignored), keyed by Telegram us
 
 Wherever a CoinGecko price is shown (`/start`, `/price`, `/currency`, `/rewards`, reward notifications), the bot attributes: **[Price data by CoinGecko](https://www.coingecko.com/)** (Telegram HTML hyperlink). Guide: https://brand.coingecko.com/resources/attribution-guide
 
-Wherever Vortex rewards history is shown (`/rewards`), the bot also attributes: **Rewards data by Vortex**.
+Wherever Vortex rewards history is shown (`/rewards`), or Vortex validator names/filters appear on `/stakes`, the bot also attributes: **Rewards data by Vortex**.
 
 ## How Solana is used
 
 - Addresses are validated as base58 32-byte pubkeys before storage.
-- `/stakes` uses `@solana/web3.js` against `SOLANA_RPC_URL` to discover stake accounts where the wallet is staker or withdrawer (active / activating / deactivating / inactive) and aggregates balances per wallet. Same-epoch activate+deactivate is classified as `inactive` (Solana stake semantics), not `activating`.
+- `/stakes` uses `@solana/web3.js` against `SOLANA_RPC_URL` to discover stake accounts where the wallet is staker or withdrawer (active / activating / deactivating / inactive) and aggregates balances per wallet. Account rows resolve validator display names via free Vortex `/validators` (cached). Same-epoch activate+deactivate is classified as `inactive` (Solana stake semantics), not `activating`.
 - `/rewards` uses free Vortex `/stake/authority/rewards` (jsonl, lamports) for lifetime withdrawer/staker reward history, plus Vortex `/epoch` for epoch dates; CoinGecko Pro prices the displayed rows.
 - Background notifications still re-use stake discovery + RPC `getInflationReward` for newly completed epochs, comparing last-seen stake activation state to detect activate / deactivate / unstake. Activate wait ETAs use `activationEpoch` with the same slot-timing path; validator names on activate and deactivate alerts come from free Vortex `/validators` (cached; vote pubkey is remembered in notify snapshots so closed/withdrawn stakes can still be labeled). Deactivate wait ETAs use `deactivationEpoch` with live slot timing from `getEpochInfo` / `getEpochSchedule` / `getRecentPerformanceSamples`, phrased like wallets (`Withdrawable in ~N hours`). Same-epoch undelegate stays on the cooldown alert path until `currentEpoch > deactivationEpoch` so “Ready to withdraw” does not disagree with wallet countdowns.
 
