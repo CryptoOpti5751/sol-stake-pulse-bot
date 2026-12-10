@@ -74,8 +74,12 @@ import {
   createStakesSession,
   fromStakesSessionOptions,
   getStakesSession,
+  namesRecordToMap,
+  readStakesSessionCache,
   toStakesSessionOptions,
   updateStakesSession,
+  writeStakesSessionCache,
+  type StakesSession,
 } from "./stakes-session.js";
 import {
   formatGettingStartedHtml,
@@ -223,6 +227,32 @@ async function lookupNamesForSummaries(
       .filter((voter): voter is string => Boolean(voter)),
   );
   return lookupValidatorNames(voteKeys);
+}
+
+/**
+ * Prefer durable session cache for filter/sort/CSV; fall back to Solana RPC and
+ * populate the cache when missing (legacy sessions / purged files).
+ */
+async function loadStakesSessionSummaries(
+  session: StakesSession,
+): Promise<{ summaries: WalletStakeSummary[]; names: Map<string, string | null> }> {
+  const cached = await readStakesSessionCache(session);
+  if (cached) {
+    return {
+      summaries: cached.summaries,
+      names: namesRecordToMap(cached.names),
+    };
+  }
+
+  const summaries = await loadWalletStakeSummaries(session.wallets);
+  const names = await lookupNamesForSummaries(summaries);
+  try {
+    await writeStakesSessionCache(session.id, summaries, names);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    console.warn(`Could not persist stakes session cache: ${detail}`);
+  }
+  return { summaries, names };
 }
 
 function buildStakesReportText(
@@ -863,6 +893,8 @@ export function createBot(token: string): Telegraf {
         userId,
         wallets,
         options: reportOptions,
+        summaries,
+        names: validatorNames,
       });
       await ctx.reply(report, {
         reply_markup: stakesInlineKeyboard(session.id, reportOptions),
@@ -911,10 +943,9 @@ export function createBot(token: string): Telegraf {
     if (action === "csv") {
       await ctx.answerCbQuery("Building CSV…");
       try {
-        const summaries = await loadWalletStakeSummaries(session.wallets);
+        const { summaries, names } = await loadStakesSessionSummaries(session);
         let options = fromStakesSessionOptions(session.options);
         options = await enrichStakesOptions(options);
-        const names = await lookupNamesForSummaries(summaries);
         const filtered = options
           ? summaries.map((summary) => applyStakesReportOptions(summary, options!, names))
           : summaries;
@@ -977,9 +1008,8 @@ export function createBot(token: string): Telegraf {
       options.validatorQuery || options.states || options.sort ? options : null;
 
     try {
-      const summaries = await loadWalletStakeSummaries(session.wallets);
+      const { summaries, names } = await loadStakesSessionSummaries(session);
       const reportOptions = await enrichStakesOptions(normalized);
-      const names = await lookupNamesForSummaries(summaries);
       const report = buildStakesReportText(summaries, reportOptions, names);
       await updateStakesSession(sessionId, (current) => ({
         ...current,
