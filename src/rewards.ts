@@ -1034,14 +1034,38 @@ export type RewardsCsvResult = {
   byteLength: number;
 };
 
+export type RewardsCsvOptions = {
+  /** User fiat vs-currency (CoinGecko), e.g. gbp. */
+  currency: string;
+  /** Current SOL price in `currency`. */
+  priceNow: number;
+  /** Optional epoch→YYYY-MM-DD cache from the rewards session. */
+  dateByEpoch?: Map<number, string>;
+};
+
+function formatPriceCsv(price: number | null): string {
+  if (price === null || !Number.isFinite(price)) {
+    return "";
+  }
+  // Enough precision for SOL spot prices across fiat codes.
+  return price.toFixed(6).replace(/\.?0+$/, "") || "0";
+}
+
 /**
- * Build a CSV document from a cached Vortex detail JSONL file.
- * Streams line-by-line into a temp file and refuses oversized exports.
+ * Build a beginner-friendly CSV from a cached Vortex detail JSONL file.
+ * Newest epochs first. Includes epoch date + CoinGecko price now / when earned.
  */
 export async function buildRewardsCsv(
   detailPath: string,
   filenameHint: string,
+  options: RewardsCsvOptions,
 ): Promise<RewardsCsvResult> {
+  const currency = options.currency.trim().toLowerCase() || DEFAULT_FIAT;
+  const currencyUpper = currency.toUpperCase();
+  const priceNow = options.priceNow;
+  // Mutate caller cache in place so session can persist newly resolved epoch dates.
+  const dateCache = options.dateByEpoch ?? new Map<number, string>();
+
   const safeHint = filenameHint.replace(/[^a-zA-Z0-9._-]+/g, "_").slice(0, 40) || "rewards";
   const filename = `sol-stake-rewards-${safeHint}.csv`;
   const outPath = path.join(
@@ -1060,35 +1084,9 @@ export async function buildRewardsCsv(
     );
   }
 
-  const header = [
-    "epoch",
-    "stakeAccount",
-    "inflationRewardSol",
-    "authority",
-    "role",
-    "voteKey",
-    "name",
-    "state",
-    "delegatedStakeSol",
-    "effectiveSol",
-    "blockRewardSol",
-    "locked",
-  ].join(",");
-
-  const output = createWriteStream(outPath, { encoding: "utf8", flags: "w" });
-  const writeChunk = (chunk: string): Promise<void> =>
-    new Promise((resolve, reject) => {
-      output.write(chunk, (err) => (err ? reject(err) : resolve()));
-    });
-
-  let rowCount = 0;
-  let byteLength = 0;
-
+  const rows: DetailRewardRow[] = [];
+  const epochs = new Set<number>();
   try {
-    const headerLine = `${header}\n`;
-    byteLength += Buffer.byteLength(headerLine, "utf8");
-    await writeChunk(headerLine);
-
     const rl = readline.createInterface({ input, crlfDelay: Infinity });
     for await (const rawLine of rl) {
       const line = rawLine.trim();
@@ -1104,20 +1102,88 @@ export async function buildRewardsCsv(
       if (typeof row.epoch !== "number" || typeof row.stakeAccount !== "string") {
         continue;
       }
+      rows.push(row);
+      epochs.add(row.epoch);
+      if (rows.length > MAX_STREAM_ROWS) {
+        throw new VortexRewardsError(
+          `Rewards CSV would exceed ${MAX_STREAM_ROWS.toLocaleString("en-US")} rows; try exporting a single wallet with /rewards <address>.`,
+          { status: null, code: "too_large" },
+        );
+      }
+    }
+  } catch (err) {
+    input.destroy();
+    if (err instanceof VortexRewardsError) {
+      throw err;
+    }
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new VortexRewardsError(
+      `Rewards CSV cache is missing or unreadable. Run /rewards again, then tap Export CSV. (${detail})`,
+      { status: null, code: "upstream", cause: err },
+    );
+  }
 
+  // Newest → oldest, then stable by stake account for readability.
+  rows.sort((a, b) => {
+    if (b.epoch !== a.epoch) {
+      return b.epoch - a.epoch;
+    }
+    return a.stakeAccount.localeCompare(b.stakeAccount);
+  });
+
+  const newestEpoch = rows.length > 0 ? rows[0]!.epoch : 0;
+  for (const epoch of epochs) {
+    if (!dateCache.has(epoch)) {
+      dateCache.set(epoch, await resolveEpochDateIso(epoch, newestEpoch));
+    }
+  }
+  const historical = await getSolFiatPricesOnDates([...dateCache.values()], currency);
+
+  const header = [
+    "Epoch",
+    "Date",
+    "Staking Reward",
+    `Price now (${currencyUpper})`,
+    `Price when earned (${currencyUpper})`,
+    "Wallet address",
+    "stakeAccount",
+    "Validator name",
+    "state",
+    "delegatedStakeSol",
+    "effectiveSol",
+  ]
+    .map(csvEscape)
+    .join(",");
+
+  const output = createWriteStream(outPath, { encoding: "utf8", flags: "w" });
+  const writeChunk = (chunk: string): Promise<void> =>
+    new Promise((resolve, reject) => {
+      output.write(chunk, (err) => (err ? reject(err) : resolve()));
+    });
+
+  let rowCount = 0;
+  let byteLength = 0;
+
+  try {
+    const headerLine = `${header}\n`;
+    byteLength += Buffer.byteLength(headerLine, "utf8");
+    await writeChunk(headerLine);
+
+    for (const row of rows) {
+      const dateIso = dateCache.get(row.epoch) ?? "";
+      const priceThen = dateIso ? (historical.get(dateIso) ?? null) : null;
       const csvLine = [
         String(row.epoch),
-        csvEscape(row.stakeAccount),
+        csvEscape(dateIso),
         formatSolCsv(row.inflationReward ?? 0),
+        formatPriceCsv(priceNow),
+        formatPriceCsv(priceThen),
         csvEscape(typeof row.authority === "string" ? row.authority : ""),
-        csvEscape(typeof row.role === "string" ? row.role : ""),
-        csvEscape(row.voteKey ?? ""),
+        csvEscape(row.stakeAccount),
         csvEscape(row.name ?? ""),
         csvEscape(row.state ?? ""),
         formatSolCsv(row.delegatedStake ?? null),
         formatSolCsv(row.effective ?? null),
-        formatSolCsv(row.blockReward ?? null),
-        row.locked === null || row.locked === undefined ? "" : row.locked ? "true" : "false",
       ].join(",");
 
       const next = `${csvLine}\n`;
@@ -1137,7 +1203,6 @@ export async function buildRewardsCsv(
     output.end();
     await finished(output);
   } catch (err) {
-    input.destroy();
     output.destroy();
     await fs.unlink(outPath).catch(() => undefined);
     if (err instanceof VortexRewardsError) {
@@ -1145,7 +1210,7 @@ export async function buildRewardsCsv(
     }
     const detail = err instanceof Error ? err.message : String(err);
     throw new VortexRewardsError(
-      `Rewards CSV cache is missing or unreadable. Run /rewards again, then tap Export CSV. (${detail})`,
+      `Could not write rewards CSV: ${detail}`,
       { status: null, code: "upstream", cause: err },
     );
   }
