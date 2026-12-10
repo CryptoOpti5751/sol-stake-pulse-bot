@@ -341,6 +341,26 @@ export async function deleteRewardsSession(id: string): Promise<void> {
   });
 }
 
+/** Remove every rewards session (and detail cache) owned by this Telegram user. */
+export async function deleteRewardsSessionsForUser(telegramUserId: number): Promise<number> {
+  return withStoreLock(async () => {
+    const store = await readStore();
+    let removed = 0;
+    for (const [id, session] of Object.entries(store)) {
+      if (session.userId !== telegramUserId) {
+        continue;
+      }
+      await removeDetailFile(session.detailPath);
+      delete store[id];
+      removed += 1;
+    }
+    if (removed > 0) {
+      await writeStore(store);
+    }
+    return removed;
+  });
+}
+
 /** Stable short fingerprint of wallets for filenames (not secret). */
 export function walletsFingerprint(wallets: string[]): string {
   const joined = [...wallets].map((w) => w.trim()).filter(Boolean).sort().join(",");

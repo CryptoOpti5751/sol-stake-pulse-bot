@@ -96,6 +96,7 @@ Do not share seed phrases. Each Telegram account has its own wallet list.
 | `/notify [on\|off\|status]` | Enable, disable, or show staking notification status |
 | `/notify quiet <start> <end>` | UTC quiet hours that suppress Telegram alerts (state still updates); `/notify quiet off` |
 | `/notify alerts …` | Show or toggle alert types: `reward`, `activated`, `deactivated`, `withdrawable`, `withdrawn` |
+| `/forget` | Explain wipe; `/forget confirm` deletes this Telegram user’s wallets, fiat prefs, notify state, and short-lived sessions |
 | `/cancel` | Cancel an in-progress `/rewards` filter prompt |
 
 Telegram’s `/` menu is registered on launch via `setMyCommands`.
@@ -138,7 +139,7 @@ Wallet state is stored in `data/wallets.json` (gitignored), keyed by Telegram us
 
 ## Attribution
 
-Wherever a CoinGecko price is shown (`/start`, `/price`, `/currency`, `/rewards`, reward notifications), the bot attributes: **[Price data by CoinGecko](https://www.coingecko.com/)** (Telegram HTML hyperlink). Guide: https://brand.coingecko.com/resources/attribution-guide
+Wherever a CoinGecko price is shown (`/start`, `/price`, `/currency`, `/rewards`, reward notifications), the bot attributes: **[Data by CoinGecko API](https://www.coingecko.com/)** (Telegram HTML hyperlink). Guide: https://brand.coingecko.com/resources/attribution-guide
 
 Wherever Vortex rewards history is shown (`/rewards`), or Vortex validator names/filters appear on `/stakes`, the bot also attributes: **Rewards data by Vortex**.
 

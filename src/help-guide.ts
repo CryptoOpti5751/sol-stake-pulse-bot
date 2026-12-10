@@ -93,6 +93,7 @@ export function formatHelpTopicHtml(topic: HelpTopicId): string {
         line("removewallet &lt;address&gt;", "stop tracking"),
         line("wallets", "list your tracked wallets"),
         line("summary", "wallets + total stake + notify/fiat"),
+        line("forget confirm", "wipe your wallets, prefs, and notify data"),
       ].join("\n");
     case "stakes":
       return [
@@ -157,6 +158,7 @@ export function formatAllCommandsHtml(): string {
     line("addwallet &lt;solana_address&gt;", "track a wallet for your Telegram user"),
     line("removewallet &lt;solana_address&gt;", "stop tracking a wallet"),
     line("wallets", "list wallets you are tracking"),
+    line("forget confirm", "wipe your wallets, fiat prefs, notify state, and sessions"),
     "",
     "<b>Staking insights</b>",
     line("summary", "wallets, total stake, notify/fiat, last reward epoch"),

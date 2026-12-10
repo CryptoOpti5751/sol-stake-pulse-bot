@@ -89,3 +89,17 @@ export async function setUserCurrency(
     return normalized;
   });
 }
+
+/** Drop this user's fiat preference (next reads fall back to USD). */
+export async function clearUserCurrency(telegramUserId: number): Promise<boolean> {
+  return withStoreLock(async () => {
+    const store = await readStore();
+    const key = userKey(telegramUserId);
+    if (!(key in store)) {
+      return false;
+    }
+    delete store[key];
+    await writeStore(store);
+    return true;
+  });
+}

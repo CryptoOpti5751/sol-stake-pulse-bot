@@ -4,7 +4,8 @@
  */
 
 export const COINGECKO_ATTRIBUTION_URL = "https://www.coingecko.com/";
-export const COINGECKO_ATTRIBUTION_TEXT = "Price data by CoinGecko";
+/** KIT / brand-aligned attribution shown wherever CoinGecko prices appear. */
+export const COINGECKO_ATTRIBUTION_TEXT = "Data by CoinGecko API";
 export const VORTEX_ATTRIBUTION_TEXT = "Rewards data by Vortex";
 
 /** Telegram HTML hyperlink for CoinGecko price attribution. */

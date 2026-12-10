@@ -23,6 +23,7 @@ const required = [
   "stakes",
   "rewards",
   "notify",
+  "forget",
   "cancel",
 ] as const;
 
@@ -43,7 +44,9 @@ assert.equal(BOT_COMMANDS.length, required.length, "unexpected extra BotCommands
 assert.match(HELP, /\/help/);
 assert.match(HELP, /topic guide \+ command list/);
 assert.match(HELP, /\/cancel/);
+assert.match(HELP, /\/forget confirm/);
 assert.match(HELP, /\/summary/);
+assert.match(byName.get("forget")!, /wipe/i);
 assert.match(HELP, /\/validators/);
 assert.match(HELP, /\/epoch/);
 assert.match(HELP, /\/notify quiet/);

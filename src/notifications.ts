@@ -434,6 +434,29 @@ export async function setNotifyAlertEnabled(
   });
 }
 
+/** Clear withdraw-ready timers and delete notify state for this Telegram user. */
+export async function clearNotifyState(telegramUserId: number): Promise<boolean> {
+  const prefix = `${telegramUserId}:`;
+  for (const key of [...withdrawReadyTimers.keys()]) {
+    if (!key.startsWith(prefix)) {
+      continue;
+    }
+    const pubkey = key.slice(prefix.length);
+    clearWithdrawReadyTimer(telegramUserId, pubkey);
+  }
+
+  return withStoreLock(async () => {
+    const store = await readStore();
+    const key = userKey(telegramUserId);
+    if (!(key in store.users)) {
+      return false;
+    }
+    delete store.users[key];
+    await writeStore(store);
+    return true;
+  });
+}
+
 async function updateUserState(
   telegramUserId: number,
   updater: (current: UserNotifyState) => UserNotifyState,
