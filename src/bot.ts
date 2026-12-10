@@ -57,6 +57,7 @@ import {
   type WalletStakeSummary,
 } from "./stakes.js";
 import { isPrivateTelegramChat, PRIVATE_CHAT_REQUIRED } from "./privacy.js";
+import { resolveValidatorQuery } from "./validators.js";
 import { addWallet, isValidSolanaAddress, listWallets, removeWallet } from "./wallets.js";
 
 /** In-chat command list shown by `/help` and `/start`. */
@@ -130,8 +131,8 @@ export const STAKE_OPTION_USAGE = [
   "    Comma-separate several states, e.g. state:inactive,deactivating",
   "    Alias: status:",
   "  validator:<text>  (alias val:)",
-  "    Substring match on the validator vote address (pubkey).",
-  "    Friendly-name matching (e.g. validator:Jito) is planned next.",
+  "    Case-insensitive substring on Vortex display name or vote address.",
+  "    If Vortex is unreachable, falls back to vote-address match only.",
   "  sort:highest|lowest|validator|validator_desc",
   "    highest/lowest by SOL; validator = vote address A→Z; validator_desc = Z→A",
   "",
@@ -140,6 +141,7 @@ export const STAKE_OPTION_USAGE = [
   "/stakes Fh3...AbC",
   "/stakes state:active sort:highest",
   "/stakes state:inactive,deactivating sort:lowest",
+  "/stakes validator:Jito sort:validator",
   "/stakes validator:5oW3 sort:validator",
   "/stakes help",
 ].join("\n");
@@ -660,8 +662,19 @@ export function createBot(token: string): Telegraf {
       for (const wallet of wallets) {
         summaries.push(await summarizeWalletStakes(wallet));
       }
-      const report = parsed.options
-        ? formatStakesReportWithOptions(summaries, parsed.options)
+
+      let reportOptions = parsed.options;
+      if (reportOptions?.validatorQuery) {
+        const match = await resolveValidatorQuery(reportOptions.validatorQuery);
+        reportOptions = {
+          ...reportOptions,
+          validatorMatchedVotes: match.votes,
+          validatorMatchUsedVortex: match.directoryOk,
+        };
+      }
+
+      const report = reportOptions
+        ? formatStakesReportWithOptions(summaries, reportOptions)
         : formatStakesReport(summaries);
       await ctx.reply(report);
     } catch (err) {

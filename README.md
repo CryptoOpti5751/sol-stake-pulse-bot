@@ -86,7 +86,7 @@ Do not share seed phrases. Each Telegram account has its own wallet list.
 | `/addwallet <solana_address>` | Validate base58 pubkey and store for this Telegram user |
 | `/removewallet <solana_address>` | Remove a tracked wallet for this Telegram user |
 | `/wallets` | List wallets tracked for this Telegram user |
-| `/stakes [solana_address] [options]` | Discover stake accounts for tracked wallets, or one address. Options: `state:<...>`, `validator:<text>` (vote-address substring today), `sort:<highest\|lowest\|validator\|validator_desc>`. `/stakes help` prints the full guide |
+| `/stakes [solana_address] [options]` | Discover stake accounts for tracked wallets, or one address. Options: `state:<...>`, `validator:<text>` (Vortex display name or vote-address substring; vote-only fallback if Vortex is down), `sort:<highest\|lowest\|validator\|validator_desc>`. `/stakes help` prints the full guide |
 | `/rewards [solana_address]` | Lifetime inflation rewards (incl. inactive/closed stake accounts) with SOL + fiat then/now; **Filters**, **Expand epoch**, **Show older/newer**, **Export CSV** |
 | `/notify [on\|off\|status]` | Enable, disable, or show staking notification status |
 | `/help` | Short command list (also registered in Telegram’s `/` menu via `setMyCommands`) |
@@ -106,7 +106,9 @@ Wallet state is stored in `data/wallets.json` (gitignored), keyed by Telegram us
   `/stakes state:active sort:highest`
 - Inactive + deactivating stakes only, lowest stake first:  
   `/stakes state:inactive,deactivating sort:lowest`
-- Validator filter (substring on **vote address** today; friendly-name matching planned), A→Z by validator:  
+- Validator filter by **display name** (Vortex) or vote-address substring, A→Z by validator:  
+  `/stakes validator:Jito sort:validator`
+- Same filter with a vote-address fragment:  
   `/stakes validator:5oW3 sort:validator`
 - Single wallet + validator filter + validator Z→A:  
   `/stakes <solana_address> validator:vote sort:validator_desc`
