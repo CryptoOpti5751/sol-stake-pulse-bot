@@ -140,3 +140,17 @@ export async function removeWallet(
     return "removed";
   });
 }
+
+/** Remove every tracked wallet for this Telegram user. Returns how many were stored. */
+export async function clearWallets(telegramUserId: number): Promise<number> {
+  return withStoreLock(async () => {
+    const store = await readStore();
+    const key = userKey(telegramUserId);
+    const count = store[key]?.length ?? 0;
+    if (key in store) {
+      delete store[key];
+      await writeStore(store);
+    }
+    return count;
+  });
+}

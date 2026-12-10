@@ -10,8 +10,14 @@ import {
   getSupportedVsCurrencies,
   isSupportedVsCurrency,
 } from "./coingecko.js";
-import { DEFAULT_FIAT, getUserCurrency, setUserCurrency } from "./currency.js";
 import {
+  clearUserCurrency,
+  DEFAULT_FIAT,
+  getUserCurrency,
+  setUserCurrency,
+} from "./currency.js";
+import {
+  clearNotifyState,
   fetchLiveEpochTiming,
   formatEpochStatus,
   formatNotifyStatus,
@@ -47,6 +53,7 @@ import {
   dateCacheFromSession,
   dateCacheToRecord,
   deleteRewardsSession,
+  deleteRewardsSessionsForUser,
   getRewardsSession,
   reserveRewardsSessionSlot,
   updateRewardsSession,
@@ -72,6 +79,7 @@ import {
 } from "./stakes.js";
 import {
   createStakesSession,
+  deleteStakesSessionsForUser,
   fromStakesSessionOptions,
   getStakesSession,
   namesRecordToMap,
@@ -93,7 +101,13 @@ import {
 } from "./help-guide.js";
 import { isPrivateTelegramChat, PRIVATE_CHAT_REQUIRED } from "./privacy.js";
 import { lookupValidatorNames, resolveValidatorQuery } from "./validators.js";
-import { addWallet, isValidSolanaAddress, listWallets, removeWallet } from "./wallets.js";
+import {
+  addWallet,
+  clearWallets,
+  isValidSolanaAddress,
+  listWallets,
+  removeWallet,
+} from "./wallets.js";
 
 export { HELP };
 
@@ -119,6 +133,7 @@ export const BOT_COMMANDS: ReadonlyArray<{ command: string; description: string 
   },
   { command: "rewards", description: "Lifetime inflation rewards + filters/CSV" },
   { command: "notify", description: "Alerts: on/off, quiet hours, alert types" },
+  { command: "forget", description: "Wipe your wallets, prefs, and notify data" },
   { command: "cancel", description: "Cancel an in-progress rewards filter prompt" },
 ];
 
@@ -1450,6 +1465,12 @@ export function createBot(token: string): Telegraf {
       await ctx.answerCbQuery("Could not identify your Telegram user.");
       return;
     }
+    if (!isPrivateTelegramChat(ctx.chat?.type)) {
+      await ctx.answerCbQuery("Open a private DM with the bot for rewards filters.", {
+        show_alert: true,
+      });
+      return;
+    }
     const sessionId = ctx.match[1] ?? "";
     const index = Number(ctx.match[2] ?? "-1");
     let session = await getRewardsSession(sessionId);
@@ -1478,6 +1499,12 @@ export function createBot(token: string): Telegraf {
     const userId = requireUserId(ctx);
     if (userId === null) {
       await ctx.answerCbQuery("Could not identify your Telegram user.");
+      return;
+    }
+    if (!isPrivateTelegramChat(ctx.chat?.type)) {
+      await ctx.answerCbQuery("Open a private DM with the bot for rewards filters.", {
+        show_alert: true,
+      });
       return;
     }
     const sessionId = ctx.match[1] ?? "";
@@ -1782,6 +1809,62 @@ export function createBot(token: string): Telegraf {
           nextSession.filters,
         ),
       });
+    }
+  });
+
+  bot.command("forget", async (ctx) => {
+    const userId = requireUserId(ctx);
+    if (userId === null) {
+      await ctx.reply("Could not identify your Telegram user.");
+      return;
+    }
+    if (!(await requirePrivateChat(ctx))) {
+      return;
+    }
+
+    const arg = commandArg(ctx.message.text).toLowerCase();
+    if (arg !== "confirm") {
+      await ctx.reply(
+        [
+          "This deletes <b>your</b> bot data on this server:",
+          "• tracked wallets",
+          "• fiat preference",
+          "• notification prefs / last-seen stake state",
+          "• short-lived /stakes and /rewards sessions",
+          "",
+          "It does not affect the Solana chain or other users.",
+          "",
+          "To proceed, send:",
+          "<code>/forget confirm</code>",
+        ].join("\n"),
+        { parse_mode: "HTML" },
+      );
+      return;
+    }
+
+    try {
+      pendingRewardsFilterPrompt.delete(userId);
+      const walletCount = await clearWallets(userId);
+      const hadCurrency = await clearUserCurrency(userId);
+      const hadNotify = await clearNotifyState(userId);
+      const rewardsSessions = await deleteRewardsSessionsForUser(userId);
+      const stakesSessions = await deleteStakesSessionsForUser(userId);
+      await ctx.reply(
+        [
+          "Your SolStakePulseBot data was wiped.",
+          `Wallets removed: ${walletCount}`,
+          `Fiat preference cleared: ${hadCurrency ? "yes" : "already default"}`,
+          `Notify state cleared: ${hadNotify ? "yes" : "none stored"}`,
+          `Rewards sessions cleared: ${rewardsSessions}`,
+          `Stakes sessions cleared: ${stakesSessions}`,
+          "",
+          "Add a wallet again with /addwallet when you are ready.",
+        ].join("\n"),
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error("Forget/wipe failed:", message);
+      await ctx.reply(`Could not wipe your data right now: ${message}`);
     }
   });
 

@@ -307,3 +307,23 @@ export async function updateStakesSession(
     return next;
   });
 }
+
+/** Remove every stakes session (and discovery cache) owned by this Telegram user. */
+export async function deleteStakesSessionsForUser(telegramUserId: number): Promise<number> {
+  return withStoreLock(async () => {
+    const store = await readStore();
+    let removed = 0;
+    for (const [id, session] of Object.entries(store)) {
+      if (session.userId !== telegramUserId) {
+        continue;
+      }
+      await removeCacheFile(session.summariesPath);
+      delete store[id];
+      removed += 1;
+    }
+    if (removed > 0) {
+      await writeStore(store);
+    }
+    return removed;
+  });
+}
