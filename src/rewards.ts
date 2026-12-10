@@ -845,7 +845,6 @@ export function formatRewardsReport(report: RewardsReport): string {
       ? shortAddress(report.wallets[0]!)
       : `${report.wallets.length} wallets`;
   const pair = `SOL/${report.currency.toUpperCase()}`;
-  const roleLabel = report.rolesUsed.length > 0 ? report.rolesUsed.join("+") : "withdrawer";
   const totalPages = Math.max(1, Math.ceil(report.epochsWithRewards / Math.max(1, report.pageSize)));
   const pageNumber = Math.min(report.pageOffset + 1, totalPages);
 
@@ -858,10 +857,11 @@ export function formatRewardsReport(report: RewardsReport): string {
       ? `${formatFiatAmount(report.totalFiatNow, report.currency)} filtered value now`
       : `${formatFiatAmount(report.totalFiatNow, report.currency)} lifetime value now`,
   );
+  // Omit Vortex authority role (withdrawer/staker) — not useful for non-technical readers.
   const metaLine = escapeHtml(
     report.epochsWithRewards > 0
-      ? `${report.stakeAccountCount} stake accounts · epochs ${report.firstEpoch}–${report.lastEpoch} · ${roleLabel}`
-      : `${report.stakeAccountCount} stake accounts · ${roleLabel}`,
+      ? `${report.stakeAccountCount} stake accounts · epochs ${report.firstEpoch}–${report.lastEpoch}`
+      : `${report.stakeAccountCount} stake accounts`,
   );
   const filterLines =
     filtered && report.filterSummary
