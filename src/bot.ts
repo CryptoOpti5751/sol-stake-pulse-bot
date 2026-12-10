@@ -665,8 +665,8 @@ export function createBot(token: string): Telegraf {
     const currency = await getUserCurrency(userId);
     await ctx.reply(
       wallets.length === 1
-        ? `Fetching lifetime staking rewards in ${currency.toUpperCase()} (Vortex; large wallets can take tens of seconds)…`
-        : `Fetching lifetime staking rewards for ${wallets.length} wallets in ${currency.toUpperCase()} (Vortex; can take a while)…`,
+        ? `Fetching lifetime staking rewards in ${currency.toUpperCase()} (Vortex; gathering your rewards…)…`
+        : `Fetching lifetime staking rewards for ${wallets.length} wallets in ${currency.toUpperCase()} (Vortex; gathering your rewards…)…`,
     );
 
     let reservedSessionId: string | null = null;
