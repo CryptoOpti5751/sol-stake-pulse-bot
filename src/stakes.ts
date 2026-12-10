@@ -416,9 +416,18 @@ function accountMatchesValidatorFilter(
   return matchedVotes?.has(voter) ?? false;
 }
 
-function applyStakesReportOptions(
+function validatorSortKey(voter: string | null, names?: ValidatorNameMap): string {
+  if (!voter) {
+    return "\uffff";
+  }
+  const name = names?.get(voter)?.trim();
+  return (name && name.length > 0 ? name : voter).toLowerCase();
+}
+
+export function applyStakesReportOptions(
   summary: WalletStakeSummary,
   options: StakesReportOptions,
+  names?: ValidatorNameMap,
 ): WalletStakeSummary {
   const normalizedValidator = options.validatorQuery?.trim().toLowerCase() ?? "";
   const stateFilter = new Set(options.states ?? []);
@@ -438,10 +447,18 @@ function applyStakesReportOptions(
       sorted.sort((a, b) => a.lamports - b.lamports);
       break;
     case "validator_asc":
-      sorted.sort((a, b) => (a.voter ?? "").localeCompare(b.voter ?? "") || b.lamports - a.lamports);
+      sorted.sort(
+        (a, b) =>
+          validatorSortKey(a.voter, names).localeCompare(validatorSortKey(b.voter, names)) ||
+          b.lamports - a.lamports,
+      );
       break;
     case "validator_desc":
-      sorted.sort((a, b) => (b.voter ?? "").localeCompare(a.voter ?? "") || b.lamports - a.lamports);
+      sorted.sort(
+        (a, b) =>
+          validatorSortKey(b.voter, names).localeCompare(validatorSortKey(a.voter, names)) ||
+          b.lamports - a.lamports,
+      );
       break;
     case "stake_desc":
     default:
@@ -473,7 +490,7 @@ function describeReportOptions(options: StakesReportOptions): string {
   if (options.validatorQuery) {
     pieces.push(
       options.validatorMatchUsedVortex
-        ? `validator name/address contains "${options.validatorQuery}"`
+        ? `validator name/address matches "${options.validatorQuery}"`
         : `validator vote address contains "${options.validatorQuery}"`,
     );
   }
@@ -487,8 +504,8 @@ function describeReportOptions(options: StakesReportOptions): string {
         : options.sort === "stake_asc"
           ? "lowest stake first"
           : options.sort === "validator_asc"
-            ? "validator A→Z"
-            : "validator Z→A";
+            ? "validator name A→Z"
+            : "validator name Z→A";
     pieces.push(`sorted: ${label}`);
   }
   if (pieces.length === 0) {
@@ -520,7 +537,9 @@ export function formatStakesReportWithOptions(
   options: StakesReportOptions,
   names?: ValidatorNameMap,
 ): string {
-  const filteredSummaries = summaries.map((summary) => applyStakesReportOptions(summary, options));
+  const filteredSummaries = summaries.map((summary) =>
+    applyStakesReportOptions(summary, options, names),
+  );
   const walletBlocks: string[] = [];
 
   for (const summary of filteredSummaries) {
@@ -555,4 +574,165 @@ export function formatStakesReportWithOptions(
     return `${body}\n\n${formatVortexAttribution()}`;
   }
   return body;
+}
+
+export type ValidatorStakeAggregate = {
+  voter: string;
+  name: string | null;
+  accounts: number;
+  totalSol: number;
+  totalLamports: number;
+};
+
+/** Aggregate stake by vote account across wallet summaries (no state filter). */
+export function aggregateValidators(
+  summaries: readonly WalletStakeSummary[],
+  names?: ValidatorNameMap,
+): ValidatorStakeAggregate[] {
+  const byVote = new Map<string, ValidatorStakeAggregate>();
+  for (const summary of summaries) {
+    for (const account of summary.accounts) {
+      if (!account.voter) {
+        continue;
+      }
+      const existing = byVote.get(account.voter);
+      if (existing) {
+        existing.accounts += 1;
+        existing.totalLamports += account.lamports;
+        existing.totalSol += account.sol;
+      } else {
+        byVote.set(account.voter, {
+          voter: account.voter,
+          name: names?.get(account.voter) ?? null,
+          accounts: 1,
+          totalLamports: account.lamports,
+          totalSol: account.sol,
+        });
+      }
+    }
+  }
+  return [...byVote.values()].sort((a, b) => b.totalLamports - a.totalLamports);
+}
+
+export function formatValidatorsReport(
+  aggregates: readonly ValidatorStakeAggregate[],
+): string {
+  if (aggregates.length === 0) {
+    return "No delegated stake accounts found for your wallets.";
+  }
+  const totalSol = aggregates.reduce((n, row) => n + row.totalSol, 0);
+  const lines = [
+    `Validators (${aggregates.length})`,
+    `Total delegated: ${formatSolAmount(totalSol)} SOL`,
+    "",
+  ];
+  const maxRows = 25;
+  for (const row of aggregates.slice(0, maxRows)) {
+    const label = row.name?.trim()
+      ? `${row.name.trim()} (${shortAddress(row.voter)})`
+      : shortAddress(row.voter);
+    lines.push(
+      `• ${label} — ${formatSolAmount(row.totalSol)} SOL · ${row.accounts} account${row.accounts === 1 ? "" : "s"}`,
+    );
+  }
+  if (aggregates.length > maxRows) {
+    lines.push(`… ${aggregates.length - maxRows} more validator(s).`);
+  }
+  if (aggregates.some((row) => row.name && row.name.trim())) {
+    lines.push("", formatVortexAttribution());
+  }
+  return lines.join("\n");
+}
+
+function csvEscape(value: string): string {
+  if (/[",\n\r]/.test(value)) {
+    return `"${value.replace(/"/g, '""')}"`;
+  }
+  return value;
+}
+
+export type StakesCsvResult = {
+  filename: string;
+  content: string;
+  rowCount: number;
+};
+
+/** Build a CSV of stake accounts (optional filter/sort already applied via summaries). */
+export function buildStakesCsv(
+  summaries: readonly WalletStakeSummary[],
+  names: ValidatorNameMap | undefined,
+  filenameHint: string,
+): StakesCsvResult {
+  const header = [
+    "Wallet Address",
+    "Stake Account Address",
+    "State",
+    "Stake (SOL)",
+    "Validator Vote Address",
+    "Validator Name",
+  ];
+  const lines = [header.join(",")];
+  let rowCount = 0;
+  for (const summary of summaries) {
+    for (const account of summary.accounts) {
+      const name = account.voter ? names?.get(account.voter)?.trim() ?? "" : "";
+      lines.push(
+        [
+          csvEscape(summary.wallet),
+          csvEscape(account.pubkey),
+          csvEscape(account.state),
+          csvEscape(String(account.sol)),
+          csvEscape(account.voter ?? ""),
+          csvEscape(name),
+        ].join(","),
+      );
+      rowCount += 1;
+    }
+  }
+  const safeHint = filenameHint.replace(/[^a-zA-Z0-9._-]+/g, "_").slice(0, 40) || "stakes";
+  return {
+    filename: `sol-stake-accounts-${safeHint}.csv`,
+    content: `${lines.join("\n")}\n`,
+    rowCount,
+  };
+}
+
+export function stakesInlineKeyboard(sessionId: string, options: StakesReportOptions | null): {
+  inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+} {
+  const states = new Set(options?.states ?? []);
+  const sort = options?.sort ?? null;
+  const stateBtn = (state: StakeActivationState, label: string) => ({
+    text: `${states.has(state) ? "✓ " : ""}${label}`,
+    callback_data: `sf:${sessionId}:t:${state}`,
+  });
+  const sortBtn = (mode: StakesSortMode, label: string) => ({
+    text: `${sort === mode ? "✓ " : ""}${label}`,
+    callback_data: `sf:${sessionId}:o:${mode}`,
+  });
+  return {
+    inline_keyboard: [
+      [
+        stateBtn("active", "Active"),
+        stateBtn("activating", "Activating"),
+      ],
+      [
+        stateBtn("deactivating", "Deactivating"),
+        stateBtn("inactive", "Inactive"),
+      ],
+      [
+        sortBtn("stake_desc", "Highest"),
+        sortBtn("stake_asc", "Lowest"),
+      ],
+      [
+        sortBtn("validator_asc", "Name A→Z"),
+        sortBtn("validator_desc", "Name Z→A"),
+      ],
+      [
+        { text: "Clear filters", callback_data: `sf:${sessionId}:clear` },
+        { text: "Export CSV", callback_data: `sf:${sessionId}:csv` },
+      ],
+      [{ text: "Help", callback_data: `sf:${sessionId}:help` }],
+    ],
+  };
 }

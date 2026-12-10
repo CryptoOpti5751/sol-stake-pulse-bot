@@ -48,6 +48,15 @@ export type NotifyStakeSnapshot = {
   deactivationEpoch: number | null;
 };
 
+export type NotifyAlertKind =
+  | "reward"
+  | "activated"
+  | "deactivated"
+  | "withdrawable"
+  | "withdrawn";
+
+export type NotifyAlertPrefs = Record<NotifyAlertKind, boolean>;
+
 export type UserNotifyState = {
   enabled: boolean;
   /** False until the first successful poll baselines last-seen state (no spam). */
@@ -57,6 +66,14 @@ export type UserNotifyState = {
   /** Highest completed epoch already considered for reward notifications. */
   lastRewardEpoch: number | null;
   stakes: Record<string, NotifyStakeSnapshot>;
+  /**
+   * Quiet hours in UTC (`startHour` inclusive → `endHour` exclusive).
+   * Nulls mean quiet hours are off. Spans midnight when start > end.
+   */
+  quietStartHour: number | null;
+  quietEndHour: number | null;
+  /** Per-alert-type toggles (missing keys default to enabled). */
+  alerts: NotifyAlertPrefs;
 };
 
 type NotifyStore = {
@@ -148,6 +165,16 @@ function userKey(telegramUserId: number): string {
   return String(telegramUserId);
 }
 
+export function defaultNotifyAlertPrefs(): NotifyAlertPrefs {
+  return {
+    reward: true,
+    activated: true,
+    deactivated: true,
+    withdrawable: true,
+    withdrawn: true,
+  };
+}
+
 function emptyUserState(): UserNotifyState {
   return {
     enabled: false,
@@ -156,7 +183,74 @@ function emptyUserState(): UserNotifyState {
     lastError: null,
     lastRewardEpoch: null,
     stakes: {},
+    quietStartHour: null,
+    quietEndHour: null,
+    alerts: defaultNotifyAlertPrefs(),
   };
+}
+
+function parseHour(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return null;
+  }
+  const hour = Math.floor(value);
+  if (hour < 0 || hour > 23) {
+    return null;
+  }
+  return hour;
+}
+
+function parseAlertPrefs(raw: unknown): NotifyAlertPrefs {
+  const defaults = defaultNotifyAlertPrefs();
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return defaults;
+  }
+  const obj = raw as Record<string, unknown>;
+  return {
+    reward: obj.reward === false ? false : true,
+    activated: obj.activated === false ? false : true,
+    deactivated: obj.deactivated === false ? false : true,
+    withdrawable: obj.withdrawable === false ? false : true,
+    withdrawn: obj.withdrawn === false ? false : true,
+  };
+}
+
+/** True when `now` falls inside the user's UTC quiet window. */
+export function isQuietHoursActive(state: UserNotifyState, now = new Date()): boolean {
+  const start = state.quietStartHour;
+  const end = state.quietEndHour;
+  if (start === null || end === null) {
+    return false;
+  }
+  const hour = now.getUTCHours();
+  if (start === end) {
+    return true;
+  }
+  if (start < end) {
+    return hour >= start && hour < end;
+  }
+  return hour >= start || hour < end;
+}
+
+export function isAlertKindEnabled(state: UserNotifyState, kind: NotifyAlertKind): boolean {
+  return state.alerts?.[kind] !== false;
+}
+
+export function shouldDeliverNotifyEvent(
+  state: UserNotifyState,
+  kind: NotifyAlertKind,
+  now = new Date(),
+): boolean {
+  if (!state.enabled) {
+    return false;
+  }
+  if (!isAlertKindEnabled(state, kind)) {
+    return false;
+  }
+  if (isQuietHoursActive(state, now)) {
+    return false;
+  }
+  return true;
 }
 
 async function ensureStore(): Promise<void> {
@@ -218,6 +312,9 @@ function parseUserState(value: unknown): UserNotifyState | null {
         ? Math.floor(raw.lastRewardEpoch)
         : null,
     stakes,
+    quietStartHour: parseHour(raw.quietStartHour),
+    quietEndHour: parseHour(raw.quietEndHour),
+    alerts: parseAlertPrefs(raw.alerts),
   };
 }
 
@@ -288,6 +385,49 @@ export async function setNotifyEnabled(
       // Keep last-seen snapshots; just stop polling for this user.
       next.enabled = false;
     }
+    store.users[key] = next;
+    await writeStore(store);
+    return next;
+  });
+}
+
+export async function setNotifyQuietHours(
+  telegramUserId: number,
+  quietStartHour: number | null,
+  quietEndHour: number | null,
+): Promise<UserNotifyState> {
+  return withStoreLock(async () => {
+    const store = await readStore();
+    const key = userKey(telegramUserId);
+    const current = store.users[key] ?? emptyUserState();
+    const next: UserNotifyState = {
+      ...current,
+      quietStartHour,
+      quietEndHour,
+    };
+    store.users[key] = next;
+    await writeStore(store);
+    return next;
+  });
+}
+
+export async function setNotifyAlertEnabled(
+  telegramUserId: number,
+  kind: NotifyAlertKind,
+  enabled: boolean,
+): Promise<UserNotifyState> {
+  return withStoreLock(async () => {
+    const store = await readStore();
+    const key = userKey(telegramUserId);
+    const current = store.users[key] ?? emptyUserState();
+    const next: UserNotifyState = {
+      ...current,
+      alerts: {
+        ...defaultNotifyAlertPrefs(),
+        ...current.alerts,
+        [kind]: enabled,
+      },
+    };
     store.users[key] = next;
     await writeStore(store);
     return next;
@@ -1228,6 +1368,24 @@ export function formatNotifyEvents(events: NotifyEvent[]): string[] {
   return messages;
 }
 
+function formatQuietHoursLine(state: UserNotifyState): string {
+  if (state.quietStartHour === null || state.quietEndHour === null) {
+    return "Quiet hours (UTC): off";
+  }
+  const start = String(state.quietStartHour).padStart(2, "0");
+  const end = String(state.quietEndHour).padStart(2, "0");
+  const active = isQuietHoursActive(state) ? " · active now" : "";
+  return `Quiet hours (UTC): ${start}:00→${end}:00${active}`;
+}
+
+function formatAlertsLine(state: UserNotifyState): string {
+  const alerts = { ...defaultNotifyAlertPrefs(), ...state.alerts };
+  const parts = (Object.keys(alerts) as NotifyAlertKind[]).map(
+    (kind) => `${kind}:${alerts[kind] ? "on" : "off"}`,
+  );
+  return `Alert types: ${parts.join(" · ")}`;
+}
+
 export function formatNotifyStatus(state: UserNotifyState, walletCount: number): string {
   const lines = [
     "Notification status",
@@ -1238,12 +1396,18 @@ export function formatNotifyStatus(state: UserNotifyState, walletCount: number):
     `Last reward epoch checked: ${state.lastRewardEpoch ?? "n/a"}`,
     `Stake accounts remembered: ${Object.keys(state.stakes).length}`,
     `Poll interval: ${Math.round(config.notifyPollIntervalMs / 1000)}s`,
+    formatQuietHoursLine(state),
+    formatAlertsLine(state),
   ];
   if (state.lastError) {
     lines.push(`Last error: ${state.lastError}`);
   }
   lines.push("");
-  lines.push("Use /notify on or /notify off to change.");
+  lines.push("Use /notify on|off|status");
+  lines.push("Quiet hours: /notify quiet <startHour> <endHour> (UTC) · /notify quiet off");
+  lines.push(
+    "Alert toggles: /notify alerts · /notify alerts <reward|activated|deactivated|withdrawable|withdrawn> <on|off>",
+  );
   return lines.join("\n");
 }
 
@@ -1554,7 +1718,12 @@ async function deliverEvents(
   telegramUserId: number,
   events: NotifyEvent[],
 ): Promise<void> {
-  const messages = formatNotifyEvents(events);
+  const state = await getNotifyState(telegramUserId);
+  const deliverable = events.filter((event) => shouldDeliverNotifyEvent(state, event.kind));
+  if (deliverable.length === 0) {
+    return;
+  }
+  const messages = formatNotifyEvents(deliverable);
   for (const text of messages) {
     try {
       await bot.telegram.sendMessage(telegramUserId, text, { parse_mode: "HTML" });
@@ -1563,6 +1732,68 @@ async function deliverEvents(
       console.error(`Failed to send notification to ${telegramUserId}:`, detail);
     }
   }
+}
+
+/**
+ * Live epoch timing from RPC (epoch info + schedule + recent performance samples).
+ * Used by `/epoch` and notification ETA math.
+ */
+export async function fetchLiveEpochTiming(): Promise<EpochTiming> {
+  const conn = connection();
+  const epochInfo = await withRpc("reading epoch info", () => conn.getEpochInfo());
+
+  let slotsPerEpoch: number | null = null;
+  try {
+    const schedule = await withRpc("reading epoch schedule", () => conn.getEpochSchedule());
+    if (typeof schedule.slotsPerEpoch === "number" && schedule.slotsPerEpoch > 0) {
+      slotsPerEpoch = schedule.slotsPerEpoch;
+    }
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    console.warn(`Epoch schedule unavailable; using fallback epoch timing: ${detail}`);
+  }
+
+  let observedMsPerSlot: number | null = null;
+  try {
+    const samples = await withRpc("reading recent performance samples", () =>
+      conn.getRecentPerformanceSamples(PERF_SAMPLE_COUNT),
+    );
+    observedMsPerSlot = averageMsPerSlotFromSamples(samples);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    console.warn(
+      `Performance samples unavailable; using ${FALLBACK_MS_PER_SLOT}ms/slot fallback: ${detail}`,
+    );
+  }
+
+  return {
+    currentEpoch: epochInfo.epoch,
+    slotIndex: epochInfo.slotIndex,
+    slotsInEpoch: epochInfo.slotsInEpoch,
+    slotsPerEpoch,
+    msPerSlot: resolveMsPerSlot(observedMsPerSlot),
+  };
+}
+
+export function formatEpochStatus(timing: EpochTiming): string {
+  const slotsLeft = Math.max(0, timing.slotsInEpoch - timing.slotIndex);
+  const msLeft = slotsLeft * timing.msPerSlot;
+  const progress =
+    timing.slotsInEpoch > 0
+      ? Math.min(100, Math.max(0, (timing.slotIndex / timing.slotsInEpoch) * 100))
+      : 0;
+  const slotsPerEpoch = timing.slotsPerEpoch ?? timing.slotsInEpoch;
+  const epochMs = slotsPerEpoch > 0 ? slotsPerEpoch * timing.msPerSlot : FALLBACK_EPOCH_MS;
+
+  return [
+    "Solana epoch",
+    `Current epoch: ${timing.currentEpoch}`,
+    `Progress: ${progress.toFixed(1)}% · slot ${timing.slotIndex.toLocaleString("en-US")} / ${timing.slotsInEpoch.toLocaleString("en-US")}`,
+    `Slots left this epoch: ${slotsLeft.toLocaleString("en-US")}`,
+    `Approx time to next epoch: ${formatApproxDuration(msLeft)}`,
+    `Observed slot time: ~${Math.round(timing.msPerSlot)}ms`,
+    `Approx full epoch length: ${formatApproxDuration(epochMs)}`,
+  ].join("\n");
 }
 
 /** Run one full poll cycle across all users with notifications enabled. */

@@ -114,15 +114,99 @@ export type ValidatorQueryMatch = {
   directoryOk: boolean;
 };
 
+/** Lowercase alphanumeric-only form for fuzzy / typo-tolerant compares. */
+export function normalizeSearchText(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
+/** Classic Levenshtein edit distance (insert / delete / substitute). */
+export function levenshteinDistance(a: string, b: string): number {
+  if (a === b) {
+    return 0;
+  }
+  if (a.length === 0) {
+    return b.length;
+  }
+  if (b.length === 0) {
+    return a.length;
+  }
+  const rows = a.length + 1;
+  const cols = b.length + 1;
+  const prev = new Array<number>(cols);
+  const curr = new Array<number>(cols);
+  for (let j = 0; j < cols; j += 1) {
+    prev[j] = j;
+  }
+  for (let i = 1; i < rows; i += 1) {
+    curr[0] = i;
+    const ca = a.charCodeAt(i - 1);
+    for (let j = 1; j < cols; j += 1) {
+      const cost = ca === b.charCodeAt(j - 1) ? 0 : 1;
+      curr[j] = Math.min(curr[j - 1]! + 1, prev[j]! + 1, prev[j - 1]! + cost);
+    }
+    for (let j = 0; j < cols; j += 1) {
+      prev[j] = curr[j]!;
+    }
+  }
+  return prev[b.length]!;
+}
+
+function fuzzyMaxEdits(needleLen: number): number {
+  if (needleLen <= 2) {
+    return 0;
+  }
+  if (needleLen <= 5) {
+    return 1;
+  }
+  return 2;
+}
+
+/**
+ * Typo-tolerant match: normalized substring, or small edit distance against the
+ * full haystack / same-length windows (for longer validator names).
+ */
+export function fuzzyTextMatch(haystack: string, needle: string): boolean {
+  const h = normalizeSearchText(haystack);
+  const n = normalizeSearchText(needle);
+  if (!n) {
+    return false;
+  }
+  if (h.includes(n)) {
+    return true;
+  }
+  const maxEdits = fuzzyMaxEdits(n.length);
+  if (maxEdits === 0) {
+    return false;
+  }
+  if (levenshteinDistance(h, n) <= maxEdits) {
+    return true;
+  }
+  if (h.length <= n.length) {
+    return false;
+  }
+  for (let len = Math.max(1, n.length - maxEdits); len <= n.length + maxEdits; len += 1) {
+    if (len > h.length) {
+      continue;
+    }
+    for (let i = 0; i + len <= h.length; i += 1) {
+      if (levenshteinDistance(h.slice(i, i + len), n) <= maxEdits) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * Pure matcher for tests and shared filter logic: case-insensitive substring on
- * vote pubkey and/or curated Vortex display name.
+ * vote pubkey, plus substring / fuzzy match on curated Vortex display names.
  */
 export function matchVotesInDirectory(
   directory: ReadonlyMap<string, string | null>,
   query: string,
 ): Set<string> {
-  const normalized = query.trim().toLowerCase();
+  const trimmed = query.trim();
+  const normalized = trimmed.toLowerCase();
   const out = new Set<string>();
   if (!normalized) {
     return out;
@@ -133,7 +217,7 @@ export function matchVotesInDirectory(
       out.add(vote);
       continue;
     }
-    if (name && name.toLowerCase().includes(normalized)) {
+    if (name && fuzzyTextMatch(name, trimmed)) {
       out.add(vote);
     }
   }

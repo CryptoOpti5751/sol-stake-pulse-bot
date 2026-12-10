@@ -85,7 +85,7 @@ const named = formatStakesReportWithOptions(
   names,
 );
 assert.match(named, /Matching accounts: 1/);
-assert.match(named, /validator name\/address contains "Jito"/);
+assert.match(named, /validator name\/address matches "Jito"/);
 assert.match(named, /validator Jito \(/);
 assert.ok(named.includes(formatVortexAttribution()));
 assert.doesNotMatch(named, /StakeOther/);
