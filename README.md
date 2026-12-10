@@ -78,7 +78,9 @@ Do not share seed phrases. Each Telegram account has its own wallet list.
 
 | Command | Behavior |
 | --- | --- |
-| `/start` | Welcome, short help, live SOL price in your fiat |
+| `/start` | Getting-started walkthrough (4 steps) + live SOL price + topic buttons |
+| `/guide` | Same getting-started walkthrough as `/start` (without the price block) |
+| `/help` | Topic menu (Getting started, Wallets, Stakes, Rewards, Alerts, …) + full grouped command list |
 | `/price` | Live SOL price from CoinGecko Pro in your fiat |
 | `/currency` | Show preferred fiat (default USD) |
 | `/currency list` | List CoinGecko Pro `/simple/supported_vs_currencies` |
@@ -94,8 +96,9 @@ Do not share seed phrases. Each Telegram account has its own wallet list.
 | `/notify [on\|off\|status]` | Enable, disable, or show staking notification status |
 | `/notify quiet <start> <end>` | UTC quiet hours that suppress Telegram alerts (state still updates); `/notify quiet off` |
 | `/notify alerts …` | Show or toggle alert types: `reward`, `activated`, `deactivated`, `withdrawable`, `withdrawn` |
-| `/help` | Short command list (also registered in Telegram’s `/` menu via `setMyCommands`) |
 | `/cancel` | Cancel an in-progress `/rewards` filter prompt |
+
+Telegram’s `/` menu is registered on launch via `setMyCommands`.
 
 Wallet state is stored in `data/wallets.json` (gitignored), keyed by Telegram user id. Notification prefs and last-seen stake/reward state live in `data/notifications.json`. Fiat preference lives in `data/currency.json`. Rewards paging/CSV sessions live in `data/rewards-sessions.json` with detail caches in `data/rewards-cache/` (same directory; default USD when unset).
 
@@ -155,7 +158,8 @@ Screenshots of `/start` and `/price` will be added once the live bot is demoed (
 ```
 src/
   index.ts          # entrypoint, setMyCommands, graceful shutdown, notification poller
-  bot.ts            # Telegraf handlers + BOT_COMMANDS / HELP /stakes help
+  bot.ts            # Telegraf handlers + BOT_COMMANDS /stakes help
+  help-guide.ts     # Getting-started + topic /help HTML + inline keyboards
   privacy.ts        # private-DM guard for wallet/staking commands
   wallets.ts        # per-user wallet JSON store + pubkey validation
   currency.ts       # per-user fiat preference JSON store (default usd)

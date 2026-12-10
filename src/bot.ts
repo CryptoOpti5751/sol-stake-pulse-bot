@@ -77,41 +77,30 @@ import {
   toStakesSessionOptions,
   updateStakesSession,
 } from "./stakes-session.js";
+import {
+  formatGettingStartedHtml,
+  formatHelpMenuHtml,
+  formatHelpTopicHtml,
+  gettingStartedKeyboard,
+  HELP,
+  helpMenuKeyboard,
+  helpTopicKeyboard,
+  parseHelpTopicId,
+} from "./help-guide.js";
 import { isPrivateTelegramChat, PRIVATE_CHAT_REQUIRED } from "./privacy.js";
 import { lookupValidatorNames, resolveValidatorQuery } from "./validators.js";
 import { addWallet, isValidSolanaAddress, listWallets, removeWallet } from "./wallets.js";
 
-/** In-chat command list shown by `/help` and `/start`. */
-export const HELP = [
-  "Commands:",
-  "/start — welcome + current SOL price (your fiat)",
-  "/price — current SOL price from CoinGecko Pro (your fiat)",
-  "/currency — show preferred fiat",
-  "/currency list — CoinGecko-supported vs currencies",
-  "/currency <code> — set preferred fiat (default usd)",
-  "/addwallet <solana_address> — track a wallet for your Telegram user",
-  "/removewallet <solana_address> — stop tracking a wallet",
-  "/wallets — list wallets you are tracking",
-  "/summary — wallets, total stake, notify/fiat, last reward epoch",
-  "/validators — validators you are staked to (name + SOL)",
-  "/epoch — current Solana epoch + ETA to next",
-  "/stakes [solana_address] [options] — stake accounts; inline filters + Export CSV — /stakes help",
-  "/rewards [solana_address] — lifetime inflation rewards (incl. inactive/closed); Filters, Expand epoch, Show older/newer, Export CSV",
-  "/notify [on|off|status] — enable, disable, or check staking notifications",
-  "/notify quiet <start> <end>|off — UTC quiet hours (suppress Telegram alerts)",
-  "/notify alerts … — show or toggle reward/activate/deactivate/withdrawable/withdrawn",
-  "/help — list available commands",
-  "/cancel — cancel an in-progress rewards filter prompt",
-  "",
-  "Privacy: use a private DM for wallet/staking commands. Tracked wallets are stored per Telegram user and are not shown to other users.",
-].join("\n");
+export { HELP };
 
 /**
  * Telegram `/` menu entries (Bot API BotCommand). Descriptions are shown while
  * the user types a command; keep each under 256 characters.
  */
 export const BOT_COMMANDS: ReadonlyArray<{ command: string; description: string }> = [
-  { command: "start", description: "Welcome, short help, live SOL price" },
+  { command: "start", description: "Getting started + live SOL price" },
+  { command: "guide", description: "New-user getting-started walkthrough" },
+  { command: "help", description: "Topic guide + full command list" },
   { command: "price", description: "Current SOL price in your preferred fiat" },
   { command: "currency", description: "Show/set fiat; /currency list for codes" },
   { command: "addwallet", description: "Track a Solana wallet (private DM)" },
@@ -126,7 +115,6 @@ export const BOT_COMMANDS: ReadonlyArray<{ command: string; description: string 
   },
   { command: "rewards", description: "Lifetime inflation rewards + filters/CSV" },
   { command: "notify", description: "Alerts: on/off, quiet hours, alert types" },
-  { command: "help", description: "List available commands" },
   { command: "cancel", description: "Cancel an in-progress rewards filter prompt" },
 ];
 
@@ -539,18 +527,27 @@ export function createBot(token: string): Telegraf {
       : "Open a private DM with this bot before /addwallet or other wallet commands so group members cannot see your addresses.";
     await ctx.reply(
       [
-        "Welcome to SolStakePulseBot.",
-        "Track Solana native staking rewards for your wallets.",
+        formatGettingStartedHtml(privacyLine),
         "",
-        privacyLine,
         "Each Telegram user has their own wallet list, fiat preference, and notification settings.",
-        "",
-        HELP,
         "",
         priceBlock,
       ].join("\n"),
-      { parse_mode: "HTML" },
+      {
+        parse_mode: "HTML",
+        reply_markup: gettingStartedKeyboard(),
+      },
     );
+  });
+
+  bot.command("guide", async (ctx) => {
+    const privacyLine = isPrivateTelegramChat(ctx.chat?.type)
+      ? "You are in a private chat — wallet tracking stays between you and this bot."
+      : "Open a private DM with this bot before /addwallet or other wallet commands so group members cannot see your addresses.";
+    await ctx.reply(formatGettingStartedHtml(privacyLine), {
+      parse_mode: "HTML",
+      reply_markup: gettingStartedKeyboard(),
+    });
   });
 
   bot.command("price", async (ctx) => {
@@ -1922,7 +1919,57 @@ export function createBot(token: string): Telegraf {
   });
 
   bot.help(async (ctx) => {
-    await ctx.reply(HELP);
+    await ctx.reply(formatHelpMenuHtml(), {
+      parse_mode: "HTML",
+      reply_markup: helpMenuKeyboard(),
+    });
+  });
+
+  bot.action(/^hg:(.+)$/i, async (ctx) => {
+    const topicRaw = ctx.match[1] ?? "";
+    const parsed = parseHelpTopicId(topicRaw);
+    if (!parsed) {
+      await ctx.answerCbQuery("Unknown help topic.");
+      return;
+    }
+
+    try {
+      if (parsed === "menu") {
+        await ctx.answerCbQuery();
+        await ctx.editMessageText(formatHelpMenuHtml(), {
+          parse_mode: "HTML",
+          reply_markup: helpMenuKeyboard(),
+        });
+        return;
+      }
+
+      await ctx.answerCbQuery();
+      await ctx.editMessageText(formatHelpTopicHtml(parsed), {
+        parse_mode: "HTML",
+        reply_markup: helpTopicKeyboard(parsed),
+      });
+    } catch (err) {
+      if (isTelegramMessageNotModified(err)) {
+        await ctx.answerCbQuery();
+        return;
+      }
+      // Callback may be on a photo/document message; fall back to a new reply.
+      console.warn(
+        `Help guide edit failed; replying instead: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      await ctx.answerCbQuery();
+      if (parsed === "menu") {
+        await ctx.reply(formatHelpMenuHtml(), {
+          parse_mode: "HTML",
+          reply_markup: helpMenuKeyboard(),
+        });
+      } else {
+        await ctx.reply(formatHelpTopicHtml(parsed), {
+          parse_mode: "HTML",
+          reply_markup: helpTopicKeyboard(parsed),
+        });
+      }
+    }
   });
 
   return bot;

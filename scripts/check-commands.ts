@@ -1,8 +1,17 @@
 import assert from "node:assert/strict";
 import { BOT_COMMANDS, HELP, STAKE_OPTION_USAGE } from "../src/bot.js";
+import {
+  formatGettingStartedHtml,
+  formatHelpMenuHtml,
+  formatHelpTopicHtml,
+  helpMenuKeyboard,
+  parseHelpTopicId,
+} from "../src/help-guide.js";
 
 const required = [
   "start",
+  "guide",
+  "help",
   "price",
   "currency",
   "addwallet",
@@ -14,7 +23,6 @@ const required = [
   "stakes",
   "rewards",
   "notify",
-  "help",
   "cancel",
 ] as const;
 
@@ -32,13 +40,25 @@ for (const name of required) {
 
 assert.equal(BOT_COMMANDS.length, required.length, "unexpected extra BotCommands");
 
-assert.match(HELP, /\/help — list available commands/);
-assert.match(HELP, /\/cancel — cancel an in-progress rewards filter prompt/);
-assert.match(HELP, /\/summary —/);
-assert.match(HELP, /\/validators —/);
-assert.match(HELP, /\/epoch —/);
+assert.match(HELP, /\/help/);
+assert.match(HELP, /topic guide \+ command list/);
+assert.match(HELP, /\/cancel/);
+assert.match(HELP, /\/summary/);
+assert.match(HELP, /\/validators/);
+assert.match(HELP, /\/epoch/);
 assert.match(HELP, /\/notify quiet/);
 assert.match(HELP, /\/stakes help/);
+assert.match(HELP, /<b>All commands<\/b>/);
+assert.match(HELP, /<b>Staking insights<\/b>/);
+
+assert.match(formatHelpMenuHtml(), /SolStakePulseBot help/);
+assert.match(formatGettingStartedHtml("private ok"), /Get started in 4 steps/);
+assert.match(formatHelpTopicHtml("stakes"), /Stakes/);
+assert.match(formatHelpTopicHtml("alerts"), /Quiet hours/);
+assert.equal(parseHelpTopicId("menu"), "menu");
+assert.equal(parseHelpTopicId("wallets"), "wallets");
+assert.equal(parseHelpTopicId("nope"), null);
+assert.ok(helpMenuKeyboard().inline_keyboard.length >= 3);
 
 assert.match(STAKE_OPTION_USAGE, /\/stakes help/);
 assert.match(STAKE_OPTION_USAGE, /state:active\|activating\|deactivating\|inactive/);
@@ -49,5 +69,6 @@ assert.match(STAKE_OPTION_USAGE, /Export CSV/);
 
 const stakes = byName.get("stakes")!;
 assert.match(stakes, /stakes help/i);
+assert.match(byName.get("guide")!, /getting-started/i);
 
-console.log("command menu + /stakes help checks passed");
+console.log("command menu + help guide checks passed");
