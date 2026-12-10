@@ -833,17 +833,26 @@ export function createBot(token: string): Telegraf {
 
     try {
       await ctx.answerCbQuery("Building CSV…");
+      const dateCache = dateCacheFromSession(session);
       const csv = await buildRewardsCsv(
         session.detailPath,
         walletsFingerprint(session.wallets),
+        {
+          currency: session.currency,
+          priceNow: session.priceNow,
+          dateByEpoch: dateCache,
+        },
       );
+      await updateRewardsSession(session.id, {
+        dateByEpoch: dateCacheToRecord(dateCache),
+      });
       await ctx.replyWithDocument(
         {
           source: createReadStream(csv.filePath),
           filename: csv.filename,
         },
         {
-          caption: `Lifetime rewards CSV · ${csv.rowCount.toLocaleString("en-US")} rows · ${session.detailRowCount.toLocaleString("en-US")} Vortex rows cached · Rewards data by Vortex`,
+          caption: `Lifetime rewards CSV · ${csv.rowCount.toLocaleString("en-US")} rows · prices in ${session.currency.toUpperCase()} (CoinGecko) · Rewards data by Vortex`,
         },
       );
     } catch (err) {
