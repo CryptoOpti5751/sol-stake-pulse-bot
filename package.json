@@ -12,7 +12,8 @@
     "test:privacy": "tsx scripts/check-privacy.ts",
     "test:commands": "tsx scripts/check-commands.ts",
     "test:validator-query": "tsx scripts/check-validator-query.ts",
-    "test:open-features": "tsx scripts/check-open-features.ts"
+    "test:open-features": "tsx scripts/check-open-features.ts",
+    "test:stakes-session-cache": "tsx scripts/check-stakes-session-cache.ts"
   },
   "engines": {
     "node": ">=20"
