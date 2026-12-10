@@ -86,10 +86,11 @@ Do not share seed phrases. Each Telegram account has its own wallet list.
 | `/addwallet <solana_address>` | Validate base58 pubkey and store for this Telegram user |
 | `/removewallet <solana_address>` | Remove a tracked wallet for this Telegram user |
 | `/wallets` | List wallets tracked for this Telegram user |
-| `/stakes [solana_address] [options]` | Discover stake accounts for tracked wallets, or one address. Options: `state:<...>`, `validator:<text>`, `sort:<highest\|lowest\|validator\|validator_desc>` |
+| `/stakes [solana_address] [options]` | Discover stake accounts for tracked wallets, or one address. Options: `state:<...>`, `validator:<text>` (vote-address substring today), `sort:<highest\|lowest\|validator\|validator_desc>`. `/stakes help` prints the full guide |
 | `/rewards [solana_address]` | Lifetime inflation rewards (incl. inactive/closed stake accounts) with SOL + fiat then/now; **Filters**, **Expand epoch**, **Show older/newer**, **Export CSV** |
 | `/notify [on\|off\|status]` | Enable, disable, or show staking notification status |
-| `/help` | Short command list |
+| `/help` | Short command list (also registered in Telegram’s `/` menu via `setMyCommands`) |
+| `/cancel` | Cancel an in-progress `/rewards` filter prompt |
 
 Wallet state is stored in `data/wallets.json` (gitignored), keyed by Telegram user id. Notification prefs and last-seen stake/reward state live in `data/notifications.json`. Fiat preference lives in `data/currency.json`. Rewards paging/CSV sessions live in `data/rewards-sessions.json` with detail caches in `data/rewards-cache/` (same directory; default USD when unset).
 
@@ -105,10 +106,12 @@ Wallet state is stored in `data/wallets.json` (gitignored), keyed by Telegram us
   `/stakes state:active sort:highest`
 - Inactive + deactivating stakes only, lowest stake first:  
   `/stakes state:inactive,deactivating sort:lowest`
-- Validator filter (substring on validator vote address), A→Z by validator:  
-  `/stakes validator:Jito sort:validator`
+- Validator filter (substring on **vote address** today; friendly-name matching planned), A→Z by validator:  
+  `/stakes validator:5oW3 sort:validator`
 - Single wallet + validator filter + validator Z→A:  
   `/stakes <solana_address> validator:vote sort:validator_desc`
+- Full option guide in chat:  
+  `/stakes help`
 
 `/rewards` pulls **lifetime** authority rewards from the free [Vortex](https://api.vx.tools/llms.txt) API (`/stake/authority/rewards`, role `withdrawer`, falling back to `staker`). That stream includes stake accounts that are now inactive or closed. The bot aggregates every epoch’s SOL and shows a **statement-style** report: bold lifetime SOL total, then date-first epoch entries (`Mar 4, 2026 · epoch N`, `+SOL`, quieter was/now fiat) so new stakers can read it like a bank receipt. When more epochs exist, an inline **Show older** button pages backward in ~15-epoch batches (**Show newer** walks back toward the latest). **Filters** supports from→to ranges for date, epoch, and SOL earned, plus wallet and validator pickers (from the session’s Vortex history); the statement shows filtered totals and keeps the unfiltered lifetime SOL noted when filters are on. **Expand epoch** opens a picker for epochs in the (filtered) history and replies with validator name, truncated wallet, and stake accounts for that epoch—kept off the main list to avoid phone clutter. **Export CSV** always appears and sends a beginner-friendly Telegram document of the full history (newest epoch first): `Epoch`, `Date`, `Staking Reward`, `Reward value when earned (FIAT)`, `Reward value now (FIAT)`, `Wallet Address`, `Stake Account Address`, `Validator Name`, `Stake State`, and `Active stake (SOL)` (Vortex effective stake, else delegated). Fiat reward values use the user’s `/currency` CoinGecko vs-code (reward SOL × spot). Paging/filters/CSV use short opaque callback tokens with a server-side session under `data/rewards-sessions.json` (detail cache in `data/rewards-cache/`). Every fiat figure is still from CoinGecko Pro. No Vortex API key is required.
 
@@ -144,8 +147,8 @@ Screenshots of `/start` and `/price` will be added once the live bot is demoed (
 
 ```
 src/
-  index.ts          # entrypoint, graceful shutdown, notification poller
-  bot.ts            # Telegraf handlers
+  index.ts          # entrypoint, setMyCommands, graceful shutdown, notification poller
+  bot.ts            # Telegraf handlers + BOT_COMMANDS / HELP /stakes help
   privacy.ts        # private-DM guard for wallet/staking commands
   wallets.ts        # per-user wallet JSON store + pubkey validation
   currency.ts       # per-user fiat preference JSON store (default usd)
@@ -158,6 +161,8 @@ src/
   coingecko.ts      # Pro SOL fiat helpers (current + historical + supported list)
   attribution.ts    # CoinGecko + Vortex user-facing attribution helpers
   config.ts         # env loading
+docs/
+  validator-name-filter-plan.md  # Planned /stakes validator: friendly-name matching
 env.example
 ```
 

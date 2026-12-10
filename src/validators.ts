@@ -2,6 +2,9 @@
  * Vortex validator directory helpers (display names by vote account).
  * Free public API. Rewards surfaces that use Vortex credit it as
  * "Rewards data by Vortex" (see `attribution.ts`).
+ *
+ * Follow-up: `/stakes validator:` name matching should reuse this directory
+ * (see `docs/validator-name-filter-plan.md`).
  */
 
 const VORTEX_BASE = "https://api.vx.tools";

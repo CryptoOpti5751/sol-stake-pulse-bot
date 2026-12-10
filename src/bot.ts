@@ -59,7 +59,8 @@ import {
 import { isPrivateTelegramChat, PRIVATE_CHAT_REQUIRED } from "./privacy.js";
 import { addWallet, isValidSolanaAddress, listWallets, removeWallet } from "./wallets.js";
 
-const HELP = [
+/** In-chat command list shown by `/help` and `/start`. */
+export const HELP = [
   "Commands:",
   "/start — welcome + current SOL price (your fiat)",
   "/price — current SOL price from CoinGecko Pro (your fiat)",
@@ -69,12 +70,35 @@ const HELP = [
   "/addwallet <solana_address> — track a wallet for your Telegram user",
   "/removewallet <solana_address> — stop tracking a wallet",
   "/wallets — list wallets you are tracking",
-  "/stakes [solana_address] [options] — stake accounts for your wallets (or one address); options: state, validator, sort",
+  "/stakes [solana_address] [options] — stake accounts for your wallets (or one address); options: state, validator, sort — /stakes help",
   "/rewards [solana_address] — lifetime inflation rewards (incl. inactive/closed); Filters, Expand epoch, Show older/newer, Export CSV",
   "/notify [on|off|status] — enable, disable, or check staking notifications",
+  "/help — list available commands",
+  "/cancel — cancel an in-progress rewards filter prompt",
   "",
   "Privacy: use a private DM for wallet/staking commands. Tracked wallets are stored per Telegram user and are not shown to other users.",
 ].join("\n");
+
+/**
+ * Telegram `/` menu entries (Bot API BotCommand). Descriptions are shown while
+ * the user types a command; keep each under 256 characters.
+ */
+export const BOT_COMMANDS: ReadonlyArray<{ command: string; description: string }> = [
+  { command: "start", description: "Welcome, short help, live SOL price" },
+  { command: "price", description: "Current SOL price in your preferred fiat" },
+  { command: "currency", description: "Show/set fiat; /currency list for codes" },
+  { command: "addwallet", description: "Track a Solana wallet (private DM)" },
+  { command: "removewallet", description: "Stop tracking a Solana wallet" },
+  { command: "wallets", description: "List wallets you are tracking" },
+  {
+    command: "stakes",
+    description: "Stake accounts; options state: validator: sort: — /stakes help",
+  },
+  { command: "rewards", description: "Lifetime inflation rewards + filters/CSV" },
+  { command: "notify", description: "Staking alerts: on, off, or status" },
+  { command: "help", description: "List available commands" },
+  { command: "cancel", description: "Cancel an in-progress rewards filter prompt" },
+];
 
 function commandArg(text: string | undefined): string {
   if (!text) {
@@ -95,17 +119,35 @@ type StakesCommandParseResult =
       error: string;
     };
 
-const STAKE_OPTION_USAGE = [
+/** Full `/stakes` option guide (also returned by `/stakes help`). */
+export const STAKE_OPTION_USAGE = [
   "Usage:",
   "/stakes [solana_address]",
-  "/stakes [solana_address] [state:active|inactive|activating|deactivating] [validator:<text>] [sort:highest|lowest|validator|validator_desc]",
+  "/stakes [solana_address] [state:...] [validator:...] [sort:...]",
+  "",
+  "Options (space-separated; : or = both work):",
+  "  state:active|activating|deactivating|inactive",
+  "    Comma-separate several states, e.g. state:inactive,deactivating",
+  "    Alias: status:",
+  "  validator:<text>  (alias val:)",
+  "    Substring match on the validator vote address (pubkey).",
+  "    Friendly-name matching (e.g. validator:Jito) is planned next.",
+  "  sort:highest|lowest|validator|validator_desc",
+  "    highest/lowest by SOL; validator = vote address A→Z; validator_desc = Z→A",
   "",
   "Examples:",
   "/stakes",
   "/stakes Fh3...AbC",
   "/stakes state:active sort:highest",
-  "/stakes validator:Jito sort:validator",
+  "/stakes state:inactive,deactivating sort:lowest",
+  "/stakes validator:5oW3 sort:validator",
+  "/stakes help",
 ].join("\n");
+
+function isStakesHelpArg(arg: string): boolean {
+  const normalized = arg.trim().toLowerCase();
+  return normalized === "help" || normalized === "options" || normalized === "?";
+}
 
 function parseStakeStates(raw: string): StakeActivationState[] | null {
   const map = new Map<string, StakeActivationState>([
@@ -583,6 +625,11 @@ export function createBot(token: string): Telegraf {
     }
 
     const arg = commandArg(ctx.message.text);
+    if (isStakesHelpArg(arg)) {
+      await ctx.reply(STAKE_OPTION_USAGE);
+      return;
+    }
+
     const parsed = parseStakesCommand(arg);
     if (!parsed.ok) {
       await ctx.reply(parsed.error);
