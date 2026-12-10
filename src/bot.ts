@@ -852,7 +852,7 @@ export function createBot(token: string): Telegraf {
           filename: csv.filename,
         },
         {
-          caption: `Lifetime rewards CSV · ${csv.rowCount.toLocaleString("en-US")} rows · prices in ${session.currency.toUpperCase()} (CoinGecko) · Rewards data by Vortex`,
+          caption: `Lifetime rewards CSV · ${csv.rowCount.toLocaleString("en-US")} rows · reward values in ${session.currency.toUpperCase()} (CoinGecko) · Rewards data by Vortex`,
         },
       );
     } catch (err) {
