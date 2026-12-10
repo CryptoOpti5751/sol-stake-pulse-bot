@@ -1,0 +1,180 @@
+import { randomBytes } from "node:crypto";
+import { promises as fs } from "node:fs";
+import path from "node:path";
+import type { StakesReportOptions, StakeActivationState, StakesSortMode } from "./stakes.js";
+
+const DATA_DIR = process.env.WALLET_DATA_DIR?.trim() || path.join(process.cwd(), "data");
+const STORE_PATH = path.join(DATA_DIR, "stakes-sessions.json");
+const SESSION_TTL_MS = 6 * 60 * 60 * 1000;
+const MAX_SESSIONS = 200;
+
+export type StakesSessionOptions = {
+  validatorQuery?: string;
+  states?: StakeActivationState[];
+  sort?: StakesSortMode;
+  validatorMatchUsedVortex?: boolean;
+  /** Vote keys matched at session create / last refresh (serializable). */
+  validatorMatchedVotes?: string[];
+};
+
+export type StakesSession = {
+  id: string;
+  userId: number;
+  createdAt: number;
+  wallets: string[];
+  options: StakesSessionOptions | null;
+};
+
+type SessionStore = Record<string, StakesSession>;
+
+let writeQueue: Promise<void> = Promise.resolve();
+
+async function ensureStore(): Promise<void> {
+  await fs.mkdir(DATA_DIR, { recursive: true });
+  try {
+    await fs.access(STORE_PATH);
+  } catch {
+    await fs.writeFile(STORE_PATH, "{}\n", "utf8");
+  }
+}
+
+async function readStore(): Promise<SessionStore> {
+  await ensureStore();
+  const raw = await fs.readFile(STORE_PATH, "utf8");
+  if (!raw.trim()) {
+    return {};
+  }
+  const parsed = JSON.parse(raw) as unknown;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Stakes session store is corrupt; expected a JSON object");
+  }
+  return parsed as SessionStore;
+}
+
+async function writeStore(store: SessionStore): Promise<void> {
+  await ensureStore();
+  const tmpPath = `${STORE_PATH}.${process.pid}.tmp`;
+  await fs.writeFile(tmpPath, `${JSON.stringify(store, null, 2)}\n`, "utf8");
+  await fs.rename(tmpPath, STORE_PATH);
+}
+
+function withStoreLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = writeQueue.then(fn, fn);
+  writeQueue = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+function purgeExpired(store: SessionStore, now = Date.now()): void {
+  for (const [id, session] of Object.entries(store)) {
+    if (now - session.createdAt > SESSION_TTL_MS) {
+      delete store[id];
+    }
+  }
+  const ids = Object.keys(store);
+  if (ids.length <= MAX_SESSIONS) {
+    return;
+  }
+  ids
+    .sort((a, b) => (store[a]?.createdAt ?? 0) - (store[b]?.createdAt ?? 0))
+    .slice(0, ids.length - MAX_SESSIONS)
+    .forEach((id) => {
+      delete store[id];
+    });
+}
+
+export function toStakesSessionOptions(
+  options: StakesReportOptions | null | undefined,
+): StakesSessionOptions | null {
+  if (!options) {
+    return null;
+  }
+  return {
+    validatorQuery: options.validatorQuery,
+    states: options.states,
+    sort: options.sort,
+    validatorMatchUsedVortex: options.validatorMatchUsedVortex,
+    validatorMatchedVotes: options.validatorMatchedVotes
+      ? [...options.validatorMatchedVotes]
+      : undefined,
+  };
+}
+
+export function fromStakesSessionOptions(
+  options: StakesSessionOptions | null | undefined,
+): StakesReportOptions | null {
+  if (!options) {
+    return null;
+  }
+  const out: StakesReportOptions = {};
+  if (options.validatorQuery) {
+    out.validatorQuery = options.validatorQuery;
+  }
+  if (options.states && options.states.length > 0) {
+    out.states = options.states;
+  }
+  if (options.sort) {
+    out.sort = options.sort;
+  }
+  if (options.validatorMatchUsedVortex !== undefined) {
+    out.validatorMatchUsedVortex = options.validatorMatchUsedVortex;
+  }
+  if (options.validatorMatchedVotes && options.validatorMatchedVotes.length > 0) {
+    out.validatorMatchedVotes = new Set(options.validatorMatchedVotes);
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+export async function createStakesSession(input: {
+  userId: number;
+  wallets: string[];
+  options: StakesReportOptions | null;
+}): Promise<StakesSession> {
+  return withStoreLock(async () => {
+    const store = await readStore();
+    purgeExpired(store);
+    const id = randomBytes(6).toString("hex");
+    const session: StakesSession = {
+      id,
+      userId: input.userId,
+      createdAt: Date.now(),
+      wallets: [...input.wallets],
+      options: toStakesSessionOptions(input.options),
+    };
+    store[id] = session;
+    await writeStore(store);
+    return session;
+  });
+}
+
+export async function getStakesSession(id: string): Promise<StakesSession | null> {
+  const store = await readStore();
+  const session = store[id];
+  if (!session) {
+    return null;
+  }
+  if (Date.now() - session.createdAt > SESSION_TTL_MS) {
+    return null;
+  }
+  return session;
+}
+
+export async function updateStakesSession(
+  id: string,
+  updater: (current: StakesSession) => StakesSession,
+): Promise<StakesSession | null> {
+  return withStoreLock(async () => {
+    const store = await readStore();
+    purgeExpired(store);
+    const current = store[id];
+    if (!current) {
+      return null;
+    }
+    const next = updater(current);
+    store[id] = next;
+    await writeStore(store);
+    return next;
+  });
+}

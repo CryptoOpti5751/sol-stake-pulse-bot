@@ -86,9 +86,14 @@ Do not share seed phrases. Each Telegram account has its own wallet list.
 | `/addwallet <solana_address>` | Validate base58 pubkey and store for this Telegram user |
 | `/removewallet <solana_address>` | Remove a tracked wallet for this Telegram user |
 | `/wallets` | List wallets tracked for this Telegram user |
-| `/stakes [solana_address] [options]` | Discover stake accounts for tracked wallets, or one address; lists account rows with Vortex display names when known. Options: `state:<...>`, `validator:<text>` (name or vote-address substring; vote-only fallback if Vortex is down), `sort:<highest\|lowest\|validator\|validator_desc>`. `/stakes help` prints the full guide |
+| `/summary` | Snapshot: wallets, total stake, fiat, notify on/off, last reward epoch checked |
+| `/validators` | Aggregated validators you stake to (Vortex name + SOL + account count) |
+| `/epoch` | Current Solana epoch, progress, and approximate ETA to the next epoch |
+| `/stakes [solana_address] [options]` | Discover stake accounts; Vortex names on rows; inline state/sort filters + **Export CSV**. Options: `state:<...>`, `validator:<text>` (name with light typo tolerance, or vote address), `sort:<highest\|lowest\|validator\|validator_desc>` (validator sorts by display name). `/stakes help` prints the full guide |
 | `/rewards [solana_address]` | Lifetime inflation rewards (incl. inactive/closed stake accounts) with SOL + fiat then/now; **Filters**, **Expand epoch**, **Show older/newer**, **Export CSV** |
 | `/notify [on\|off\|status]` | Enable, disable, or show staking notification status |
+| `/notify quiet <start> <end>` | UTC quiet hours that suppress Telegram alerts (state still updates); `/notify quiet off` |
+| `/notify alerts …` | Show or toggle alert types: `reward`, `activated`, `deactivated`, `withdrawable`, `withdrawn` |
 | `/help` | Short command list (also registered in Telegram’s `/` menu via `setMyCommands`) |
 | `/cancel` | Cancel an in-progress `/rewards` filter prompt |
 
@@ -154,17 +159,18 @@ src/
   privacy.ts        # private-DM guard for wallet/staking commands
   wallets.ts        # per-user wallet JSON store + pubkey validation
   currency.ts       # per-user fiat preference JSON store (default usd)
-  stakes.ts         # Solana stake account discovery + formatting
+  stakes.ts         # Solana stake account discovery + formatting + CSV/keyboard
+  stakes-session.ts # short-lived /stakes filter + CSV session JSON store
   rewards.ts         # lifetime Vortex rewards report + CSV (CoinGecko fiat on shown pages)
   rewards-session.ts # short-lived /rewards paging + filters + CSV session JSON store
   rewards-query.ts   # filter/expand helpers over Vortex detail JSONL
-  notifications.ts  # notify prefs, last-seen state, background poller
-  validators.ts     # Vortex validator directory names (vote → display name)
+  notifications.ts  # notify prefs (quiet hours / alert types), epoch timing, poller
+  validators.ts     # Vortex validator directory names + fuzzy name match
   coingecko.ts      # Pro SOL fiat helpers (current + historical + supported list)
   attribution.ts    # CoinGecko + Vortex user-facing attribution helpers
   config.ts         # env loading
 docs/
-  validator-name-filter-plan.md  # Planned /stakes validator: friendly-name matching
+  validator-name-filter-plan.md  # /stakes validator: name matching notes
 env.example
 ```
 

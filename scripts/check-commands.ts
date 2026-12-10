@@ -8,6 +8,9 @@ const required = [
   "addwallet",
   "removewallet",
   "wallets",
+  "summary",
+  "validators",
+  "epoch",
   "stakes",
   "rewards",
   "notify",
@@ -31,13 +34,18 @@ assert.equal(BOT_COMMANDS.length, required.length, "unexpected extra BotCommands
 
 assert.match(HELP, /\/help — list available commands/);
 assert.match(HELP, /\/cancel — cancel an in-progress rewards filter prompt/);
+assert.match(HELP, /\/summary —/);
+assert.match(HELP, /\/validators —/);
+assert.match(HELP, /\/epoch —/);
+assert.match(HELP, /\/notify quiet/);
 assert.match(HELP, /\/stakes help/);
 
 assert.match(STAKE_OPTION_USAGE, /\/stakes help/);
 assert.match(STAKE_OPTION_USAGE, /state:active\|activating\|deactivating\|inactive/);
-assert.match(STAKE_OPTION_USAGE, /Vortex display name/);
+assert.match(STAKE_OPTION_USAGE, /typo tolerance/);
+assert.match(STAKE_OPTION_USAGE, /display name A→Z/);
 assert.match(STAKE_OPTION_USAGE, /validator:Jito/);
-assert.match(STAKE_OPTION_USAGE, /vote address/);
+assert.match(STAKE_OPTION_USAGE, /Export CSV/);
 
 const stakes = byName.get("stakes")!;
 assert.match(stakes, /stakes help/i);

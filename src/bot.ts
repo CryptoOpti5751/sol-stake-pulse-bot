@@ -1,4 +1,7 @@
 import { createReadStream } from "node:fs";
+import { writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { Telegraf } from "telegraf";
 import { formatCoinGeckoAttributionHtml } from "./attribution.js";
 import {
@@ -9,9 +12,14 @@ import {
 } from "./coingecko.js";
 import { DEFAULT_FIAT, getUserCurrency, setUserCurrency } from "./currency.js";
 import {
+  fetchLiveEpochTiming,
+  formatEpochStatus,
   formatNotifyStatus,
   getNotifyState,
+  setNotifyAlertEnabled,
   setNotifyEnabled,
+  setNotifyQuietHours,
+  type NotifyAlertKind,
 } from "./notifications.js";
 import {
   buildRewardsCsv,
@@ -47,8 +55,14 @@ import {
   type RewardsSession,
 } from "./rewards-session.js";
 import {
+  aggregateValidators,
+  applyStakesReportOptions,
+  buildStakesCsv,
+  formatSolAmount,
   formatStakesReportWithOptions,
   formatStakesReport,
+  formatValidatorsReport,
+  stakesInlineKeyboard,
   type StakesReportOptions,
   type StakesSortMode,
   type StakeActivationState,
@@ -56,6 +70,13 @@ import {
   summarizeWalletStakes,
   type WalletStakeSummary,
 } from "./stakes.js";
+import {
+  createStakesSession,
+  fromStakesSessionOptions,
+  getStakesSession,
+  toStakesSessionOptions,
+  updateStakesSession,
+} from "./stakes-session.js";
 import { isPrivateTelegramChat, PRIVATE_CHAT_REQUIRED } from "./privacy.js";
 import { lookupValidatorNames, resolveValidatorQuery } from "./validators.js";
 import { addWallet, isValidSolanaAddress, listWallets, removeWallet } from "./wallets.js";
@@ -71,9 +92,14 @@ export const HELP = [
   "/addwallet <solana_address> — track a wallet for your Telegram user",
   "/removewallet <solana_address> — stop tracking a wallet",
   "/wallets — list wallets you are tracking",
-  "/stakes [solana_address] [options] — stake accounts for your wallets (or one address); options: state, validator, sort — /stakes help",
+  "/summary — wallets, total stake, notify/fiat, last reward epoch",
+  "/validators — validators you are staked to (name + SOL)",
+  "/epoch — current Solana epoch + ETA to next",
+  "/stakes [solana_address] [options] — stake accounts; inline filters + Export CSV — /stakes help",
   "/rewards [solana_address] — lifetime inflation rewards (incl. inactive/closed); Filters, Expand epoch, Show older/newer, Export CSV",
   "/notify [on|off|status] — enable, disable, or check staking notifications",
+  "/notify quiet <start> <end>|off — UTC quiet hours (suppress Telegram alerts)",
+  "/notify alerts … — show or toggle reward/activate/deactivate/withdrawable/withdrawn",
   "/help — list available commands",
   "/cancel — cancel an in-progress rewards filter prompt",
   "",
@@ -91,12 +117,15 @@ export const BOT_COMMANDS: ReadonlyArray<{ command: string; description: string 
   { command: "addwallet", description: "Track a Solana wallet (private DM)" },
   { command: "removewallet", description: "Stop tracking a Solana wallet" },
   { command: "wallets", description: "List wallets you are tracking" },
+  { command: "summary", description: "Wallets, total stake, notify + fiat snapshot" },
+  { command: "validators", description: "Validators you stake to (name + SOL)" },
+  { command: "epoch", description: "Current Solana epoch + ETA to next" },
   {
     command: "stakes",
-    description: "Stake accounts; options state: validator: sort: — /stakes help",
+    description: "Stake accounts; filters/CSV buttons — /stakes help",
   },
   { command: "rewards", description: "Lifetime inflation rewards + filters/CSV" },
-  { command: "notify", description: "Staking alerts: on, off, or status" },
+  { command: "notify", description: "Alerts: on/off, quiet hours, alert types" },
   { command: "help", description: "List available commands" },
   { command: "cancel", description: "Cancel an in-progress rewards filter prompt" },
 ];
@@ -131,10 +160,12 @@ export const STAKE_OPTION_USAGE = [
   "    Comma-separate several states, e.g. state:inactive,deactivating",
   "    Alias: status:",
   "  validator:<text>  (alias val:)",
-  "    Case-insensitive substring on Vortex display name or vote address.",
+  "    Match Vortex display name (substring or light typo tolerance) or vote address.",
   "    If Vortex is unreachable, falls back to vote-address match only.",
   "  sort:highest|lowest|validator|validator_desc",
-  "    highest/lowest by SOL; validator = vote address A→Z; validator_desc = Z→A",
+  "    highest/lowest by SOL; validator = display name A→Z; validator_desc = Z→A",
+  "",
+  "Inline buttons on /stakes toggle state/sort filters and Export CSV.",
   "",
   "Examples:",
   "/stakes",
@@ -149,6 +180,71 @@ export const STAKE_OPTION_USAGE = [
 function isStakesHelpArg(arg: string): boolean {
   const normalized = arg.trim().toLowerCase();
   return normalized === "help" || normalized === "options" || normalized === "?";
+}
+
+const STAKE_SORT_MODES = new Set<StakesSortMode>([
+  "stake_desc",
+  "stake_asc",
+  "validator_asc",
+  "validator_desc",
+]);
+
+const STAKE_STATES = new Set<StakeActivationState>([
+  "active",
+  "activating",
+  "deactivating",
+  "inactive",
+]);
+
+const NOTIFY_ALERT_KINDS = new Set<NotifyAlertKind>([
+  "reward",
+  "activated",
+  "deactivated",
+  "withdrawable",
+  "withdrawn",
+]);
+
+async function enrichStakesOptions(
+  options: StakesReportOptions | null,
+): Promise<StakesReportOptions | null> {
+  if (!options?.validatorQuery) {
+    return options;
+  }
+  const match = await resolveValidatorQuery(options.validatorQuery);
+  return {
+    ...options,
+    validatorMatchedVotes: match.votes,
+    validatorMatchUsedVortex: match.directoryOk,
+  };
+}
+
+async function loadWalletStakeSummaries(wallets: string[]): Promise<WalletStakeSummary[]> {
+  const summaries: WalletStakeSummary[] = [];
+  for (const wallet of wallets) {
+    summaries.push(await summarizeWalletStakes(wallet));
+  }
+  return summaries;
+}
+
+async function lookupNamesForSummaries(
+  summaries: readonly WalletStakeSummary[],
+): Promise<Map<string, string | null>> {
+  const voteKeys = summaries.flatMap((summary) =>
+    summary.accounts
+      .map((account) => account.voter)
+      .filter((voter): voter is string => Boolean(voter)),
+  );
+  return lookupValidatorNames(voteKeys);
+}
+
+function buildStakesReportText(
+  summaries: WalletStakeSummary[],
+  options: StakesReportOptions | null,
+  names: Map<string, string | null>,
+): string {
+  return options
+    ? formatStakesReportWithOptions(summaries, options, names)
+    : formatStakesReport(summaries, names);
 }
 
 function parseStakeStates(raw: string): StakeActivationState[] | null {
@@ -616,6 +712,110 @@ export function createBot(token: string): Telegraf {
     );
   });
 
+  bot.command("summary", async (ctx) => {
+    const userId = requireUserId(ctx);
+    if (userId === null) {
+      await ctx.reply("Could not identify your Telegram user.");
+      return;
+    }
+    if (!(await requirePrivateChat(ctx))) {
+      return;
+    }
+
+    const wallets = await listWallets(userId);
+    const currency = await getUserCurrency(userId);
+    const notify = await getNotifyState(userId);
+
+    if (wallets.length === 0) {
+      await ctx.reply(
+        [
+          "Summary",
+          "Wallets: 0 — add one with /addwallet <solana_address>",
+          `Fiat: ${currency.toUpperCase()}`,
+          `Notifications: ${notify.enabled ? "on" : "off"}`,
+          `Last reward epoch checked: ${notify.lastRewardEpoch ?? "n/a"}`,
+        ].join("\n"),
+      );
+      return;
+    }
+
+    await ctx.reply("Building summary…");
+    try {
+      const summaries = await loadWalletStakeSummaries(wallets);
+      const totalSol = summaries.reduce((n, s) => n + s.totalSol, 0);
+      const totalAccounts = summaries.reduce((n, s) => n + s.accounts.length, 0);
+      const priceBlock = await solPriceBlock(currency);
+      await ctx.reply(
+        [
+          "Summary",
+          `Wallets: ${wallets.length}`,
+          ...wallets.slice(0, 5).map((w, i) => `  ${i + 1}. ${w}`),
+          ...(wallets.length > 5 ? [`  … ${wallets.length - 5} more`] : []),
+          `Stake accounts: ${totalAccounts} · Total: ${formatSolAmount(totalSol)} SOL`,
+          `Fiat: ${currency.toUpperCase()}`,
+          `Notifications: ${notify.enabled ? "on" : "off"}`,
+          `Last reward epoch checked: ${notify.lastRewardEpoch ?? "n/a"}`,
+          "",
+          priceBlock,
+        ].join("\n"),
+        { parse_mode: "HTML" },
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error("Summary failed:", message);
+      await ctx.reply(`Could not build summary right now: ${message}`);
+    }
+  });
+
+  bot.command("validators", async (ctx) => {
+    const userId = requireUserId(ctx);
+    if (userId === null) {
+      await ctx.reply("Could not identify your Telegram user.");
+      return;
+    }
+    if (!(await requirePrivateChat(ctx))) {
+      return;
+    }
+
+    const wallets = await listWallets(userId);
+    if (wallets.length === 0) {
+      await ctx.reply("No wallets yet. Add one with /addwallet <solana_address>.");
+      return;
+    }
+
+    await ctx.reply("Looking up validators…");
+    try {
+      const summaries = await loadWalletStakeSummaries(wallets);
+      const names = await lookupNamesForSummaries(summaries);
+      const aggregates = aggregateValidators(summaries, names);
+      await ctx.reply(formatValidatorsReport(aggregates));
+    } catch (err) {
+      const message =
+        err instanceof StakeRpcError
+          ? err.message
+          : err instanceof Error
+            ? err.message
+            : String(err);
+      console.error("Validators report failed:", message);
+      await ctx.reply(
+        err instanceof StakeRpcError
+          ? message
+          : `Could not build validators report right now: ${message}`,
+      );
+    }
+  });
+
+  bot.command("epoch", async (ctx) => {
+    try {
+      const timing = await fetchLiveEpochTiming();
+      await ctx.reply(formatEpochStatus(timing));
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error("Epoch status failed:", message);
+      await ctx.reply(`Could not read epoch info right now: ${message}`);
+    }
+  });
+
   bot.command("stakes", async (ctx) => {
     const userId = requireUserId(ctx);
     if (userId === null) {
@@ -658,32 +858,18 @@ export function createBot(token: string): Telegraf {
     );
 
     try {
-      const summaries: WalletStakeSummary[] = [];
-      for (const wallet of wallets) {
-        summaries.push(await summarizeWalletStakes(wallet));
-      }
-
-      let reportOptions = parsed.options;
-      if (reportOptions?.validatorQuery) {
-        const match = await resolveValidatorQuery(reportOptions.validatorQuery);
-        reportOptions = {
-          ...reportOptions,
-          validatorMatchedVotes: match.votes,
-          validatorMatchUsedVortex: match.directoryOk,
-        };
-      }
-
-      const voteKeys = summaries.flatMap((summary) =>
-        summary.accounts
-          .map((account) => account.voter)
-          .filter((voter): voter is string => Boolean(voter)),
-      );
-      const validatorNames = await lookupValidatorNames(voteKeys);
-
-      const report = reportOptions
-        ? formatStakesReportWithOptions(summaries, reportOptions, validatorNames)
-        : formatStakesReport(summaries, validatorNames);
-      await ctx.reply(report);
+      const summaries = await loadWalletStakeSummaries(wallets);
+      const reportOptions = await enrichStakesOptions(parsed.options);
+      const validatorNames = await lookupNamesForSummaries(summaries);
+      const report = buildStakesReportText(summaries, reportOptions, validatorNames);
+      const session = await createStakesSession({
+        userId,
+        wallets,
+        options: reportOptions,
+      });
+      await ctx.reply(report, {
+        reply_markup: stakesInlineKeyboard(session.id, reportOptions),
+      });
     } catch (err) {
       const message =
         err instanceof StakeRpcError
@@ -697,6 +883,126 @@ export function createBot(token: string): Telegraf {
           ? message
           : `Could not discover stake accounts right now: ${message}`,
       );
+    }
+  });
+
+  bot.action(/^sf:([a-f0-9]+):(.*)$/i, async (ctx) => {
+    const userId = requireUserId(ctx);
+    if (userId === null) {
+      await ctx.answerCbQuery("Could not identify your Telegram user.");
+      return;
+    }
+    if (!(await requirePrivateChat(ctx))) {
+      await ctx.answerCbQuery();
+      return;
+    }
+
+    const sessionId = ctx.match[1]!;
+    const action = ctx.match[2]!;
+    const session = await getStakesSession(sessionId);
+    if (!session || session.userId !== userId) {
+      await ctx.answerCbQuery("Session expired. Run /stakes again.");
+      return;
+    }
+
+    if (action === "help") {
+      await ctx.answerCbQuery();
+      await ctx.reply(STAKE_OPTION_USAGE);
+      return;
+    }
+
+    if (action === "csv") {
+      await ctx.answerCbQuery("Building CSV…");
+      try {
+        const summaries = await loadWalletStakeSummaries(session.wallets);
+        let options = fromStakesSessionOptions(session.options);
+        options = await enrichStakesOptions(options);
+        const names = await lookupNamesForSummaries(summaries);
+        const filtered = options
+          ? summaries.map((summary) => applyStakesReportOptions(summary, options!, names))
+          : summaries;
+        const csv = buildStakesCsv(filtered, names, sessionId);
+        const tmpPath = path.join(os.tmpdir(), csv.filename);
+        await writeFile(tmpPath, csv.content, "utf8");
+        await ctx.replyWithDocument({
+          source: createReadStream(tmpPath),
+          filename: csv.filename,
+        }, {
+          caption: `Stakes CSV · ${csv.rowCount.toLocaleString("en-US")} rows`,
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        console.error("Stakes CSV failed:", message);
+        await ctx.reply(`Could not export stakes CSV: ${message}`);
+      }
+      return;
+    }
+
+    let options = fromStakesSessionOptions(session.options) ?? {};
+
+    if (action === "clear") {
+      options = session.options?.validatorQuery
+        ? { validatorQuery: session.options.validatorQuery }
+        : {};
+    } else if (action.startsWith("t:")) {
+      const state = action.slice(2) as StakeActivationState;
+      if (!STAKE_STATES.has(state)) {
+        await ctx.answerCbQuery("Unknown state filter.");
+        return;
+      }
+      const current = new Set(options.states ?? []);
+      if (current.has(state)) {
+        current.delete(state);
+      } else {
+        current.add(state);
+      }
+      if (current.size === 0) {
+        delete options.states;
+      } else {
+        options.states = [...current];
+      }
+    } else if (action.startsWith("o:")) {
+      const sort = action.slice(2) as StakesSortMode;
+      if (!STAKE_SORT_MODES.has(sort)) {
+        await ctx.answerCbQuery("Unknown sort.");
+        return;
+      }
+      options.sort = options.sort === sort ? undefined : sort;
+      if (!options.sort) {
+        delete options.sort;
+      }
+    } else {
+      await ctx.answerCbQuery("Unknown action.");
+      return;
+    }
+
+    const normalized: StakesReportOptions | null =
+      options.validatorQuery || options.states || options.sort ? options : null;
+
+    try {
+      const summaries = await loadWalletStakeSummaries(session.wallets);
+      const reportOptions = await enrichStakesOptions(normalized);
+      const names = await lookupNamesForSummaries(summaries);
+      const report = buildStakesReportText(summaries, reportOptions, names);
+      await updateStakesSession(sessionId, (current) => ({
+        ...current,
+        options: toStakesSessionOptions(reportOptions),
+      }));
+      await ctx.answerCbQuery("Updated");
+      try {
+        await ctx.editMessageText(report, {
+          reply_markup: stakesInlineKeyboard(sessionId, reportOptions),
+        });
+      } catch (err) {
+        if (!isTelegramMessageNotModified(err)) {
+          throw err;
+        }
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error("Stakes filter update failed:", message);
+      await ctx.answerCbQuery("Update failed");
+      await ctx.reply(`Could not update stakes view: ${message}`);
     }
   });
 
@@ -1462,7 +1768,9 @@ export function createBot(token: string): Telegraf {
       return;
     }
 
-    const arg = commandArg(ctx.message.text).toLowerCase();
+    const rawArg = commandArg(ctx.message.text);
+    const arg = rawArg.toLowerCase();
+    const parts = rawArg.trim().split(/\s+/).filter(Boolean);
     const wallets = await listWallets(userId);
     const currency = await getUserCurrency(userId);
 
@@ -1473,6 +1781,96 @@ export function createBot(token: string): Telegraf {
           formatNotifyStatus(state, wallets.length),
           `Reward fiat: ${currency.toUpperCase()} (change with /currency)`,
         ].join("\n"),
+      );
+      return;
+    }
+
+    if (parts[0]?.toLowerCase() === "quiet") {
+      if (parts.length === 1 || parts[1]?.toLowerCase() === "off") {
+        const state = await setNotifyQuietHours(userId, null, null);
+        await ctx.reply(
+          ["Quiet hours disabled.", "", formatNotifyStatus(state, wallets.length)].join("\n"),
+        );
+        return;
+      }
+      if (parts.length >= 3) {
+        const start = Number(parts[1]);
+        const end = Number(parts[2]);
+        if (
+          !Number.isInteger(start) ||
+          !Number.isInteger(end) ||
+          start < 0 ||
+          start > 23 ||
+          end < 0 ||
+          end > 23
+        ) {
+          await ctx.reply(
+            "Quiet hours need integer UTC hours 0–23.\nExample: /notify quiet 22 7\nDisable: /notify quiet off",
+          );
+          return;
+        }
+        const state = await setNotifyQuietHours(userId, start, end);
+        await ctx.reply(
+          [
+            `Quiet hours set to ${String(start).padStart(2, "0")}:00→${String(end).padStart(2, "0")}:00 UTC.`,
+            "Alerts are suppressed during this window (state still updates).",
+            "",
+            formatNotifyStatus(state, wallets.length),
+          ].join("\n"),
+        );
+        return;
+      }
+      await ctx.reply("Usage: /notify quiet <startHour> <endHour> · /notify quiet off");
+      return;
+    }
+
+    if (parts[0]?.toLowerCase() === "alerts") {
+      if (parts.length === 1) {
+        const state = await getNotifyState(userId);
+        await ctx.reply(formatNotifyStatus(state, wallets.length));
+        return;
+      }
+      if (parts.length >= 3) {
+        const kindRaw = parts[1]!.toLowerCase();
+        const aliases: Record<string, NotifyAlertKind> = {
+          reward: "reward",
+          rewards: "reward",
+          activated: "activated",
+          activate: "activated",
+          activation: "activated",
+          deactivated: "deactivated",
+          deactivate: "deactivated",
+          deactivation: "deactivated",
+          withdrawable: "withdrawable",
+          ready: "withdrawable",
+          withdrawn: "withdrawn",
+          closed: "withdrawn",
+        };
+        const kind = aliases[kindRaw];
+        const enabledRaw = parts[2]!.toLowerCase();
+        if (!kind || !NOTIFY_ALERT_KINDS.has(kind)) {
+          await ctx.reply(
+            "Unknown alert type. Use reward, activated, deactivated, withdrawable, or withdrawn.",
+          );
+          return;
+        }
+        if (!["on", "off", "enable", "disable", "true", "false", "1", "0"].includes(enabledRaw)) {
+          await ctx.reply("Use on or off. Example: /notify alerts reward off");
+          return;
+        }
+        const enabled = ["on", "enable", "true", "1"].includes(enabledRaw);
+        const state = await setNotifyAlertEnabled(userId, kind, enabled);
+        await ctx.reply(
+          [
+            `Alert type ${kind} turned ${enabled ? "on" : "off"}.`,
+            "",
+            formatNotifyStatus(state, wallets.length),
+          ].join("\n"),
+        );
+        return;
+      }
+      await ctx.reply(
+        "Usage: /notify alerts · /notify alerts <reward|activated|deactivated|withdrawable|withdrawn> <on|off>",
       );
       return;
     }
@@ -1513,7 +1911,14 @@ export function createBot(token: string): Telegraf {
       return;
     }
 
-    await ctx.reply("Usage: /notify [on|off|status]");
+    await ctx.reply(
+      [
+        "Usage:",
+        "/notify [on|off|status]",
+        "/notify quiet <startHour> <endHour> · /notify quiet off",
+        "/notify alerts · /notify alerts <type> <on|off>",
+      ].join("\n"),
+    );
   });
 
   bot.help(async (ctx) => {

@@ -18,11 +18,11 @@ Let users filter with friendly names the way they expect, e.g. `validator:Jito`,
 6. **Docs / help:** `STAKE_OPTION_USAGE`, README, and `/stakes help` use `validator:Jito` again.
 7. **Display names on rows:** `/stakes` account rows show `Name (shortVote)` when Vortex knows the validator (default and filtered reports).
 
-## Non-goals (first pass)
+## Follow-ups landed later
 
-- Fuzzy / typo-tolerant search
-- Ranking multiple name hits beyond “any substring match”
-- Changing `sort:validator` to sort by display name (can follow once names appear in the report)
+- Fuzzy / typo-tolerant display-name search (`fuzzyTextMatch`)
+- `sort:validator` / `validator_desc` sort by Vortex display name when known
+- Ranking beyond “any match” remains out of scope
 
 ## Verification
 
