@@ -1043,17 +1043,35 @@ export type RewardsCsvOptions = {
   dateByEpoch?: Map<number, string>;
 };
 
-function formatPriceCsv(price: number | null): string {
-  if (price === null || !Number.isFinite(price)) {
+/** Fiat value of a staking reward (reward SOL × SOL spot), for CSV cells. */
+function formatRewardFiatCsv(rewardLamports: number, solPrice: number | null): string {
+  if (solPrice === null || !Number.isFinite(solPrice)) {
     return "";
   }
-  // Enough precision for SOL spot prices across fiat codes.
-  return price.toFixed(6).replace(/\.?0+$/, "") || "0";
+  const sol = rewardLamports / LAMPORTS_PER_SOL;
+  const fiat = sol * solPrice;
+  if (!Number.isFinite(fiat)) {
+    return "";
+  }
+  const abs = Math.abs(fiat);
+  const digits = abs > 0 && abs < 0.01 ? 6 : abs > 0 && abs < 1 ? 4 : 2;
+  return fiat.toFixed(digits).replace(/\.?0+$/, "") || "0";
+}
+
+/** Active/earning stake for the epoch: prefer Vortex `effective`, else delegated. */
+function activeStakeLamports(row: DetailRewardRow): number | null {
+  if (row.effective !== null && Number.isFinite(row.effective)) {
+    return row.effective;
+  }
+  if (row.delegatedStake !== null && Number.isFinite(row.delegatedStake)) {
+    return row.delegatedStake;
+  }
+  return null;
 }
 
 /**
  * Build a beginner-friendly CSV from a cached Vortex detail JSONL file.
- * Newest epochs first. Includes epoch date + CoinGecko price now / when earned.
+ * Newest epochs first. Includes epoch date + fiat reward value then/now (CoinGecko).
  */
 export async function buildRewardsCsv(
   detailPath: string,
@@ -1143,14 +1161,13 @@ export async function buildRewardsCsv(
     "Epoch",
     "Date",
     "Staking Reward",
-    `Price now (${currencyUpper})`,
-    `Price when earned (${currencyUpper})`,
-    "Wallet address",
-    "stakeAccount",
-    "Validator name",
-    "state",
-    "delegatedStakeSol",
-    "effectiveSol",
+    `Reward value when earned (${currencyUpper})`,
+    `Reward value now (${currencyUpper})`,
+    "Wallet Address",
+    "Stake Account Address",
+    "Validator Name",
+    "Stake State",
+    "Active stake (SOL)",
   ]
     .map(csvEscape)
     .join(",");
@@ -1172,18 +1189,18 @@ export async function buildRewardsCsv(
     for (const row of rows) {
       const dateIso = dateCache.get(row.epoch) ?? "";
       const priceThen = dateIso ? (historical.get(dateIso) ?? null) : null;
+      const rewardLamports = row.inflationReward ?? 0;
       const csvLine = [
         String(row.epoch),
         csvEscape(dateIso),
-        formatSolCsv(row.inflationReward ?? 0),
-        formatPriceCsv(priceNow),
-        formatPriceCsv(priceThen),
+        formatSolCsv(rewardLamports),
+        formatRewardFiatCsv(rewardLamports, priceThen),
+        formatRewardFiatCsv(rewardLamports, priceNow),
         csvEscape(typeof row.authority === "string" ? row.authority : ""),
         csvEscape(row.stakeAccount),
         csvEscape(row.name ?? ""),
         csvEscape(row.state ?? ""),
-        formatSolCsv(row.delegatedStake ?? null),
-        formatSolCsv(row.effective ?? null),
+        formatSolCsv(activeStakeLamports(row)),
       ].join(",");
 
       const next = `${csvLine}\n`;
