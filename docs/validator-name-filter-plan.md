@@ -16,7 +16,7 @@ Let users filter with friendly names the way they expect, e.g. `validator:Jito`,
 4. **Failure mode:** if Vortex is unreachable, log a warning and fall back to vote-address-only match.
 5. **Attribution:** filtered stakes reports that used Vortex append `Rewards data by Vortex`.
 6. **Docs / help:** `STAKE_OPTION_USAGE`, README, and `/stakes help` use `validator:Jito` again.
-7. **Optional follow-on (still open):** show Vortex display names on `/stakes` account rows.
+7. **Display names on rows:** `/stakes` account rows show `Name (shortVote)` when Vortex knows the validator (default and filtered reports).
 
 ## Non-goals (first pass)
 
