@@ -10,7 +10,8 @@
     "dev": "tsx src/index.ts",
     "typecheck": "tsc --noEmit",
     "test:privacy": "tsx scripts/check-privacy.ts",
-    "test:commands": "tsx scripts/check-commands.ts"
+    "test:commands": "tsx scripts/check-commands.ts",
+    "test:validator-query": "tsx scripts/check-validator-query.ts"
   },
   "engines": {
     "node": ">=20"

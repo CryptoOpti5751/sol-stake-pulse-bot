@@ -35,7 +35,8 @@ assert.match(HELP, /\/stakes help/);
 
 assert.match(STAKE_OPTION_USAGE, /\/stakes help/);
 assert.match(STAKE_OPTION_USAGE, /state:active\|activating\|deactivating\|inactive/);
-assert.match(STAKE_OPTION_USAGE, /Friendly-name matching/);
+assert.match(STAKE_OPTION_USAGE, /Vortex display name/);
+assert.match(STAKE_OPTION_USAGE, /validator:Jito/);
 assert.match(STAKE_OPTION_USAGE, /vote address/);
 
 const stakes = byName.get("stakes")!;

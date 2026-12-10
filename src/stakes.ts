@@ -5,6 +5,7 @@ import {
   type AccountInfo,
   type ParsedAccountData,
 } from "@solana/web3.js";
+import { formatVortexAttribution } from "./attribution.js";
 import { config } from "./config.js";
 import { isValidSolanaAddress } from "./wallets.js";
 
@@ -50,6 +51,13 @@ export type StakesSortMode =
 
 export type StakesReportOptions = {
   validatorQuery?: string;
+  /**
+   * Vote pubkeys matched via Vortex name/address search for `validatorQuery`.
+   * Combined with a direct substring match on each account's vote pubkey.
+   */
+  validatorMatchedVotes?: ReadonlySet<string>;
+  /** True when Vortex directory resolution succeeded for this filter. */
+  validatorMatchUsedVortex?: boolean;
   states?: StakeActivationState[];
   sort?: StakesSortMode;
 };
@@ -338,6 +346,24 @@ export function formatStakesReport(summaries: WalletStakeSummary[]): string {
   return header + blocks.join("\n\n");
 }
 
+function accountMatchesValidatorFilter(
+  account: StakeAccountSummary,
+  normalizedValidator: string,
+  matchedVotes: ReadonlySet<string> | undefined,
+): boolean {
+  if (!normalizedValidator) {
+    return true;
+  }
+  const voter = account.voter;
+  if (!voter) {
+    return false;
+  }
+  if (voter.toLowerCase().includes(normalizedValidator)) {
+    return true;
+  }
+  return matchedVotes?.has(voter) ?? false;
+}
+
 function applyStakesReportOptions(
   summary: WalletStakeSummary,
   options: StakesReportOptions,
@@ -345,15 +371,13 @@ function applyStakesReportOptions(
   const normalizedValidator = options.validatorQuery?.trim().toLowerCase() ?? "";
   const stateFilter = new Set(options.states ?? []);
   const shouldFilterState = stateFilter.size > 0;
+  const matchedVotes = options.validatorMatchedVotes;
 
   const filtered = summary.accounts.filter((account) => {
     if (shouldFilterState && !stateFilter.has(account.state)) {
       return false;
     }
-    if (!normalizedValidator) {
-      return true;
-    }
-    return (account.voter ?? "").toLowerCase().includes(normalizedValidator);
+    return accountMatchesValidatorFilter(account, normalizedValidator, matchedVotes);
   });
 
   const sorted = [...filtered];
@@ -395,7 +419,11 @@ function applyStakesReportOptions(
 function describeReportOptions(options: StakesReportOptions): string {
   const pieces: string[] = [];
   if (options.validatorQuery) {
-    pieces.push(`validator contains "${options.validatorQuery}"`);
+    pieces.push(
+      options.validatorMatchUsedVortex
+        ? `validator name/address contains "${options.validatorQuery}"`
+        : `validator vote address contains "${options.validatorQuery}"`,
+    );
   }
   if (options.states && options.states.length > 0) {
     pieces.push(`states: ${options.states.join(", ")}`);
@@ -464,5 +492,9 @@ export function formatStakesReportWithOptions(
     headerLines.push(filterLine);
   }
 
-  return `${headerLines.join("\n")}\n\n${walletBlocks.join("\n\n")}`;
+  const body = `${headerLines.join("\n")}\n\n${walletBlocks.join("\n\n")}`;
+  if (options.validatorQuery && options.validatorMatchUsedVortex) {
+    return `${body}\n\n${formatVortexAttribution()}`;
+  }
+  return body;
 }
