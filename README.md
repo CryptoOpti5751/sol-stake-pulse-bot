@@ -63,7 +63,7 @@ The bot is safe to share widely (e.g. an X post) as long as deploy secrets stay 
 4. Redeploy so the DM-only privacy build is live, then smoke-test: private `/addwallet` works; the same command in a group is refused.
 5. Share only the Telegram bot link (`https://t.me/SolStakePulseBot`). Ask followers to open a **private chat** and run `/start` — never paste seed phrases or private keys.
 
-### Suggested tester instructions (paste into X / Discord)
+### Suggested tester instructions
 
 ```text
 Try SolStakePulseBot (private DM only):
